@@ -779,9 +779,9 @@ const listener = (req, res) => handle(req, res).catch(() => {
   else res.end();
 });
 
-const server = tls ? createHttpsServer(tls, listener) : createServer(listener);
-const listenPort = Number(process.env.PORT) || config.port || 3000;
-const listenHost = process.env.RENDER ? '0.0.0.0' : (config.host || '0.0.0.0');
+const listenPort = Number(process.env.PORT) || config.port;
+const listenHost = '0.0.0.0';
+server.listen(listenPort, config.host, () => {
 
 server.listen(listenPort, listenHost, () => {
   console.log(`Solstice dashboard at ${protocol}//${config.host}:${server.address().port}`);
