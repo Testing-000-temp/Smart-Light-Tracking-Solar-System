@@ -789,3 +789,4 @@ server.listen(listenPort, listenHost, () => {
     console.warn('Warning: SUPABASE_SERVICE_ROLE_KEY is not set. Set it in env or server.mjs for full server-side relay.');
   }
 });
+}
