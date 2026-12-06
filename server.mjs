@@ -779,14 +779,15 @@ const listener = (req, res) => handle(req, res).catch(() => {
   else res.end();
 });
 
-const listenPort = Number(process.env.PORT) || config.port;
+
+const server = tls ? createHttpsServer(tls, listener) : createServer(listener);
+
+const listenPort = Number(process.env.PORT) || config.port || 3000;
 const listenHost = '0.0.0.0';
-server.listen(listenPort, listenHost, () => {
 
 server.listen(listenPort, listenHost, () => {
-  console.log(`Solstice dashboard at ${protocol}//${config.host}:${server.address().port}`);
+  console.log(`Solstice dashboard at ${protocol}//${listenHost}:${server.address().port}`);
   if (!hasServiceRole()) {
-    console.warn('Warning: SUPABASE_SERVICE_ROLE_KEY is not set. Set it in env or server.mjs for full server-side relay.');
+    console.warn('Warning: SUPABASE_SERVICE_ROLE_KEY is not set. Set it in env for full server-side relay.');
   }
 });
-}
