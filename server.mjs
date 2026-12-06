@@ -780,8 +780,10 @@ const listener = (req, res) => handle(req, res).catch(() => {
 });
 
 const server = tls ? createHttpsServer(tls, listener) : createServer(listener);
-const listenPort = Number(process.env.PORT) || config.port;
-server.listen(listenPort, config.host, () => {
+const listenPort = Number(process.env.PORT) || config.port || 3000;
+const listenHost = process.env.RENDER ? '0.0.0.0' : (config.host || '0.0.0.0');
+
+server.listen(listenPort, listenHost, () => {
   console.log(`Solstice dashboard at ${protocol}//${config.host}:${server.address().port}`);
   if (!hasServiceRole()) {
     console.warn('Warning: SUPABASE_SERVICE_ROLE_KEY is not set. Set it in env or server.mjs for full server-side relay.');
