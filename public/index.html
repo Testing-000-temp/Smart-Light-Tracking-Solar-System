@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Solstice is the control dashboard for your ESP8266 and Arduino solar tracker.">
+<title>Solstice · Solar Tracker</title>
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+<script defer src="supabase-config.js"></script>
+<script defer src="scene.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<header class="mast">
+  <div class="bar">
+    <a class="brand" href="./"><img src="mark.svg" width="39" height="39" alt=""><span>Solstice<small>SOLAR TRACKER</small></span></a>
+    <div class="header-actions">
+      <div id="guestNav" class="header-group">
+        <a class="header-btn" href="/auth?mode=signin">Sign In</a>
+        <a class="header-btn primary" href="/auth?mode=signup">Sign Up</a>
+      </div>
+      <div id="userNav" class="header-group" hidden>
+        <span id="espStatusPill" class="esp-pill" aria-live="polite">ESP: Not paired</span>
+        <button id="addDeviceButton" type="button" class="primary" aria-haspopup="dialog">Add Device</button>
+        <span id="userEmailChip" class="user-chip" title="Signed-in account"></span>
+        <button id="headerSignOut" type="button">Sign Out</button>
+      </div>
+      <button id="theme" type="button" aria-pressed="true">Light mode</button>
+    </div>
+  </div>
+</header>
+<main id="overview">
+<nav class="section-nav" aria-label="Dashboard sections">
+<a href="#overview" aria-current="location">Overview</a>
+<a href="#solar-angle">Solar angle</a>
+<a href="#battery-charge">Battery charge</a>
+<a href="#power-voltage">Power &amp; voltage</a>
+</nav>
+<div class="intro"><div><p class="eyebrow"><span></span> SINGLE-AXIS SOLAR TRACKER</p><h1>Tracker dashboard<span>.</span></h1><p class="subtitle">See your panel angle, battery charge, and electrical readings in one place.</p></div><span id="status" class="badge" role="status">Demo mode</span></div>
+<div class="snapshot" aria-label="Dashboard summary">
+<a class="card" href="#solar-angle"><span>Servo angle</span><strong id="summaryAngle">—</strong><small>Commanded position</small></a>
+<a class="card" href="#power-voltage"><span>Panel power</span><strong id="summaryWatts">—</strong><small>Electrical readings</small></a>
+<a class="card" href="#power-voltage"><span>Panel voltage</span><strong id="summaryVolts">—</strong><small>Electrical readings</small></a>
+<a class="card battery-summary" href="#battery-charge"><span>Battery charge</span><strong id="summaryBattery">—</strong><small id="summaryBatteryStatus">Charge level</small></a>
+</div>
+<div class="dashboard" id="solar-angle">
+<section class="card visual" aria-labelledby="visual-title">
+<div class="sectionhead"><div><p class="eyebrow">PANEL ORIENTATION</p><h2 id="visual-title">3D tracker</h2></div><button type="button" id="resetView">Reset view</button></div>
+<div class="stage"><canvas id="scene" tabindex="0" aria-label="Interactive 3D solar tracker. Use arrow keys to orbit."></canvas><div class="readout"><small>COMMANDED ANGLE</small><strong id="angle">45°</strong></div><span class="tip">Drag to orbit <i></i> Arrow keys</span></div>
+<div class="sensors"><div><span>East LDR</span><strong id="east">—</strong><i aria-hidden="true"><b id="eastBar"></b></i></div><div><span>West LDR</span><strong id="west">—</strong><i aria-hidden="true"><b id="westBar"></b></i></div></div>
+<p class="sensor-note" id="lightHelp">Digital inputs report a light threshold, not intensity.</p>
+</section>
+<section class="card controls" aria-labelledby="controls-title">
+<div class="sectionhead"><div><p class="eyebrow">TRACKING</p><h2 id="controls-title">Panel controls</h2></div><span class="control-icon" aria-hidden="true">⌖</span></div>
+<div class="modes" role="group" aria-label="Tracking mode"><button id="auto" aria-pressed="true">Automatic</button><button id="manual" aria-pressed="false">Manual</button></div>
+<p id="modeHelp">The demo follows a simulated light source.</p><p class="servo-note">The SG90 angle is the controller’s command. The panel has no separate position sensor in the parts list.</p>
+<div class="divider"></div>
+<label for="target">Target angle <output id="desired" for="target">45°</output></label>
+<input type="range" id="target" min="20" max="160" value="45" disabled>
+<div class="axis"><span>20°</span><span>90°</span><span>160°</span></div>
+<div class="angle-actions"><button id="apply" type="button" disabled>Set angle</button><button id="center" type="button" disabled>Center at 90°</button></div>
+<p id="feedback" role="status"></p>
+</section>
+</div>
+<div class="operations">
+<section class="card charge" id="battery-charge" aria-labelledby="chargeTitle">
+<div class="sectionhead"><div><p class="eyebrow">ENERGY STORAGE</p><h2 id="chargeTitle">Battery charge</h2></div><span id="chargeState" class="charge-state">Demo reading</span></div>
+<div class="charge-body">
+<div class="battery-gauge" aria-hidden="true"><div id="chargeFill"></div><i></i><i></i><i></i></div>
+<div>
+<p class="charge-caption">Estimated battery percentage</p>
+<strong id="chargeNumber">—</strong>
+<p id="chargeHelp">Simulated battery reading.</p>
+<meter id="chargeMeter" min="0" max="100" low="20" high="100" optimum="80" hidden aria-label="Estimated battery percentage"></meter>
+</div>
+</div>
+</section>
+<section class="card electrical" id="power-voltage" aria-labelledby="electricalTitle">
+<div class="sectionhead"><div><p class="eyebrow">TELEMETRY</p><h2 id="electricalTitle">Power &amp; voltage</h2></div><p id="electricalHelp">Simulated readings</p></div>
+<section class="rail" aria-labelledby="solarRail"><h3 id="solarRail">Solar panel <span>INA219 · Panel circuit</span></h3><dl>
+<div><dt>Voltage</dt><dd id="volts">—</dd></div><div><dt>Current</dt><dd id="amps">—</dd></div>
+<div><dt>Power</dt><dd id="watts">—</dd></div><div><dt>Shunt voltage</dt><dd id="pvShunt">—</dd></div>
+</dl></section>
+<section class="rail" aria-labelledby="batteryRail"><h3 id="batteryRail">Battery pack <span>INA219 · Battery circuit</span></h3><dl>
+<div><dt>Pack voltage</dt><dd id="battery">—</dd></div><div><dt>Pack current</dt><dd id="batteryAmps">—</dd></div>
+<div><dt>Pack power</dt><dd id="batteryWatts">—</dd></div><div><dt>Shunt voltage</dt><dd id="batteryShunt">—</dd></div>
+<div><dt>Battery flow</dt><dd id="batteryFlow">—</dd></div><div><dt>Charge estimate</dt><dd id="batteryPercent">—</dd></div>
+</dl></section>
+<p class="rail-note">Positive battery current means charging; negative means discharging. Charge percentage is shown only when the controller reports an estimate.</p>
+</section>
+</div>
+<section class="card diagnostics" aria-labelledby="diagTitle">
+<div class="sectionhead"><div><p class="eyebrow">CONTROLLER</p><h2 id="diagTitle">Device diagnostics</h2></div><p>Optional ESP8266 readings</p></div>
+<dl><div><dt>Wi-Fi signal</dt><dd id="wifi">—</dd></div><div><dt>Uptime</dt><dd id="uptime">—</dd></div></dl>
+</section>
+<p class="hardware-note"><strong>Not measured by the listed parts:</strong> light intensity in lux, actual panel position, individual cell voltages, and temperature. The INA219 does not directly measure battery charge percentage.</p>
+<footer class="project-footer social-footer" id="socialLinks" aria-label="Social links">
+<div class="social-buttons">
+<button type="button" class="social-button" data-social="instagram">Instagram</button>
+<button type="button" class="social-button" data-social="github">GitHub</button>
+<button type="button" class="social-button" data-social="linkedin">LinkedIn</button>
+</div>
+</footer>
+</main>
+<dialog id="deviceDialog" aria-labelledby="deviceDialogTitle">
+<form id="deviceForm">
+<div class="dialog-head"><h2 id="deviceDialogTitle">Pair ESP8266 Device</h2><button id="closeDeviceDialog" type="button" aria-label="Close device pairing">✕</button></div>
+<p id="deviceDialogMessage" role="status">Enter your ESP8266 Wi-Fi portal credentials to link and auto-connect this tracker to your account.</p>
+<label for="espDeviceId">Device ID</label>
+<input id="espDeviceId" type="text" value="solar-tracker-main" maxlength="64" pattern="[A-Za-z0-9_-]{2,64}" required>
+<label for="espDeviceUrl">ESP8266 URL / IP <small>(optional if set in config.json)</small></label>
+<input id="espDeviceUrl" type="text" maxlength="200" placeholder="http://192.168.1.50">
+<label for="espUsername">ESP Username</label>
+<input id="espUsername" type="text" maxlength="128" autocomplete="username" required>
+<label for="espPassword">ESP Password</label>
+<input id="espPassword" type="password" maxlength="256" autocomplete="current-password" required>
+<p id="deviceError" role="alert"></p>
+<div class="dialog-actions"><button id="cancelDeviceButton" type="button">Cancel</button><button id="deviceSubmit" class="primary" type="submit">Verify &amp; Pair</button></div>
+</form>
+</dialog>
+
+<dialog id="socialDialog" class="social-dialog" aria-labelledby="socialDialogTitle">
+<div class="dialog-head">
+<h2 id="socialDialogTitle">Social profiles</h2>
+<button id="closeSocialDialog" type="button" aria-label="Close social profiles">✕</button>
+</div>
+<p id="socialDialogHint">Choose an account to open.</p>
+<div id="socialAccountList" class="social-account-list"></div>
+</dialog>
+</body>
+</html>

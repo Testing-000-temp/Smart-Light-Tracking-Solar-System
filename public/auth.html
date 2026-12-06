@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Sign in or create a Solstice Solar Tracker account.">
+<title>Sign In · Solstice Solar Tracker</title>
+<link rel="icon" href="mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+<script defer src="supabase-config.js"></script>
+<script defer src="auth.js"></script>
+</head>
+<body>
+<header class="mast">
+  <div class="bar">
+    <a class="brand" href="/">
+      <img src="mark.svg" width="39" height="39" alt="">
+      <span>Solstice<small>SOLAR TRACKER</small></span>
+    </a>
+    <nav class="header-actions" aria-label="Authentication navigation">
+      <button id="theme" type="button" aria-pressed="true">Light mode</button>
+      <a class="header-btn" href="/">← Dashboard</a>
+    </nav>
+  </div>
+</header>
+
+<main class="auth-page">
+  <section class="card auth-card" aria-labelledby="authPageTitle">
+    <p class="eyebrow"><span></span> SOLSTICE ACCOUNT</p>
+    <h1 id="authPageTitle" class="auth-heading">Welcome back</h1>
+    <p id="authPageSubtitle" class="auth-subtitle">Sign in to connect your ESP8266 solar tracker and view live telemetry.</p>
+
+    <div id="authFormPanel">
+      <div class="auth-tabs" role="tablist" aria-label="Authentication mode">
+        <button id="signInTab" type="button" class="primary" role="tab" aria-selected="true">Sign In</button>
+        <button id="signUpTab" type="button" role="tab" aria-selected="false">Sign Up</button>
+      </div>
+
+      <form id="authPageForm" class="auth-form">
+        <label for="authEmail">Email address</label>
+        <input id="authEmail" type="email" maxlength="254" autocomplete="email" placeholder="you@example.com" required>
+
+        <label for="authPassword">Password</label>
+        <input id="authPassword" type="password" minlength="6" maxlength="128" autocomplete="current-password" placeholder="At least 6 characters" required>
+
+        <p id="authStatusMessage" class="auth-status" role="status"></p>
+        <p id="authErrorMessage" class="auth-error" role="alert"></p>
+
+        <div class="auth-submit-row">
+          <button id="authSubmitBtn" class="primary" type="submit">Sign In</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="alreadySignedInPanel" class="auth-signed-in" hidden>
+      <p class="auth-signed-label">Signed in as <strong id="signedInUserEmail"></strong></p>
+      <div class="auth-submit-row">
+        <a class="header-btn primary" href="/">Open Dashboard</a>
+        <button id="authSignOutBtn" type="button">Sign Out</button>
+      </div>
+    </div>
+  </section>
+</main>
+</body>
+</html>
