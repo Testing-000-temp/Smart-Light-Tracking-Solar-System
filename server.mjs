@@ -781,7 +781,7 @@ const listener = (req, res) => handle(req, res).catch(() => {
 
 const listenPort = Number(process.env.PORT) || config.port;
 const listenHost = '0.0.0.0';
-server.listen(listenPort, config.host, () => {
+server.listen(listenPort, listenHost, () => {
 
 server.listen(listenPort, listenHost, () => {
   console.log(`Solstice dashboard at ${protocol}//${config.host}:${server.address().port}`);
