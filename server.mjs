@@ -1,9 +1,11 @@
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { readFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import mqtt from 'mqtt';
 
 const config = JSON.parse(readFileSync(new URL('config.json', import.meta.url), 'utf8'));
+const startedAt = Date.now();
 
 function validateDeviceBaseUrl(rawUrl) {
   if (!rawUrl) return null;
@@ -26,16 +28,12 @@ const tls = config.tls ? {
 } : null;
 const protocol = tls ? 'https:' : 'http:';
 
-// Read public Supabase config fallback from public/supabase-config.js if env vars are omitted.
 function loadPublicSupabaseDefaults() {
   try {
     const raw = readFileSync(new URL('public/supabase-config.js', import.meta.url), 'utf8');
     const urlMatch = /url\s*:\s*["']([^"']+)["']/.exec(raw);
     const keyMatch = /publishableKey\s*:\s*["']([^"']+)["']/.exec(raw);
-    return {
-      url: urlMatch?.[1] || '',
-      publishableKey: keyMatch?.[1] || ''
-    };
+    return { url: urlMatch?.[1] || '', publishableKey: keyMatch?.[1] || '' };
   } catch {
     return { url: '', publishableKey: '' };
   }
@@ -44,35 +42,47 @@ function loadPublicSupabaseDefaults() {
 const publicSupabase = loadPublicSupabaseDefaults();
 
 // ============================================================================
-// SERVER-ONLY SUPABASE CONFIGURATION
-// Set these via environment variables (recommended) or paste into config.json /
-// the placeholders below. NEVER expose SUPABASE_SERVICE_ROLE_KEY to the browser
-// or ESP8266 firmware.
+// SERVER ENVIRONMENT CONFIGURATION
+// Set these via Render / shell environment variables. NEVER expose secrets
+// (SUPABASE_SERVICE_ROLE_KEY, MQTT_PASSWORD, MQTT_DEVICE_PASSWORD) to browser JS.
 // ============================================================================
 const SUPABASE_URL = (
   process.env.SUPABASE_URL ||
   config.supabaseUrl ||
   publicSupabase.url ||
-  'PASTE_YOUR_SUPABASE_URL_HERE'
+  ''
 ).replace(/\/+$/, '');
 
 const SUPABASE_PUBLISHABLE_KEY =
   process.env.SUPABASE_PUBLISHABLE_KEY ||
   config.supabasePublishableKey ||
   publicSupabase.publishableKey ||
-  'PASTE_YOUR_SUPABASE_PUBLISHABLE_KEY_HERE';
+  '';
 
 const SUPABASE_SERVICE_ROLE_KEY =
   process.env.SUPABASE_SERVICE_ROLE_KEY ||
   config.supabaseServiceRoleKey ||
-  'PASTE_YOUR_SUPABASE_SERVICE_ROLE_KEY_HERE';
+  '';
+
+const MQTT_BROKER_URL = (process.env.MQTT_BROKER_URL || '').trim();
+const MQTT_USERNAME = (process.env.MQTT_USERNAME || '').trim();
+const MQTT_PASSWORD = process.env.MQTT_PASSWORD || '';
+const MQTT_DEVICE_USERNAME = (process.env.MQTT_DEVICE_USERNAME || MQTT_USERNAME).trim();
+const MQTT_DEVICE_PASSWORD = process.env.MQTT_DEVICE_PASSWORD || MQTT_PASSWORD;
 
 const isConfigured = value => Boolean(value && !String(value).startsWith('PASTE_'));
 const hasSupabasePublic = () => isConfigured(SUPABASE_URL) && isConfigured(SUPABASE_PUBLISHABLE_KEY);
 const hasServiceRole = () => isConfigured(SUPABASE_URL) && isConfigured(SUPABASE_SERVICE_ROLE_KEY);
+const hasMqttConfig = () => isConfigured(MQTT_BROKER_URL);
 
 const verifiedSupabaseTokens = new Map();
+const deviceAuthCache = new Map();
+const lastAuthTouch = new Map();
+const lastLowBatteryAlert = new Map();
 const activeRelays = new Map();
+const rateBuckets = new Map();
+const sessions = new Map();
+const attempts = new Map();
 const sessionAge = 8 * 60 * 60 * 1000;
 
 const assets = new Map([
@@ -88,8 +98,6 @@ const assets = new Map([
   ['/mark.svg', ['mark.svg', 'image/svg+xml']]
 ].map(([route, [name, type]]) => [route, [readFileSync(new URL('public/' + name, import.meta.url)), type]]));
 
-const sessions = new Map();
-const attempts = new Map();
 const escape = value => String(value).replace(/[&<>"']/g, ch => ({
   '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
 }[ch]));
@@ -100,7 +108,7 @@ function reply(res, status, body, type = 'text/plain; charset=utf-8') {
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy': "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; connect-src 'self' https://*.supabase.co wss://*.supabase.co; img-src 'self' https:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    'Content-Security-Policy': "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; connect-src 'self' https://*.supabase.co wss://*.supabase.co; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
   });
   res.end(body);
 }
@@ -135,23 +143,519 @@ ${message ? '<p role="alert">' + escape(message) + '</p>' : ''}
 }
 function adminPage(res, session) {
   page(res, 'Device admin', `<p>Signed in as <strong>${escape(session.username)}</strong>.</p>
-<p>ESP8266 endpoint <strong>${escape(defaultDevice ? defaultDevice.host : 'Configured per device')}</strong></p>
+<p>ESP8266 endpoint <strong>${escape(defaultDevice ? defaultDevice.host : 'Cloud MQTT')}</strong></p>
 <p>Open the dashboard to view live battery and tracker telemetry or change the tracking mode.</p>
 <form method="post" action="/logout"><div class="actions">
 <a class="toolbar-link" href="/">Open dashboard</a><button type="submit">Sign out</button></div></form>`);
 }
 
-async function readBody(req) {
+async function readBody(req, maxBytes = 16384) {
   let bytes = 0;
   const chunks = [];
   for await (const chunk of req) {
     bytes += chunk.length;
-    if (bytes > 8192) throw new Error('Request body too large');
+    if (bytes > maxBytes) throw Object.assign(new Error('Request body too large'), { statusCode: 413 });
     chunks.push(chunk);
   }
   return Buffer.concat(chunks).toString('utf8');
 }
 
+async function readJsonBody(req) {
+  const raw = await readBody(req);
+  if (!raw.trim()) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error('Invalid JSON payload'), { statusCode: 400 });
+  }
+}
+
+function getClientIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function checkRateLimit(bucket, key, limit, windowMs) {
+  const now = Date.now();
+  const composite = `${bucket}:${key}`;
+  const current = rateBuckets.get(composite);
+  if (!current || current.resetAt <= now) {
+    rateBuckets.set(composite, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  current.count += 1;
+  return current.count <= limit;
+}
+
+function getEffectiveOrigin(req) {
+  const forwardedProto = typeof req.headers['x-forwarded-proto'] === 'string'
+    ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+    : '';
+  const proto = forwardedProto || (tls ? 'https' : 'http');
+  const host = typeof req.headers['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0].trim()
+    : req.headers.host;
+  return host ? `${proto}://${host}` : '';
+}
+
+function isOriginAllowed(req) {
+  if (!req.headers.origin) return true;
+  const expected = getEffectiveOrigin(req);
+  if (req.headers.origin === expected) return true;
+  const host = req.headers.host;
+  if (host && (req.headers.origin === `https://${host}` || req.headers.origin === `http://${host}`)) {
+    return true;
+  }
+  return false;
+}
+
+function prune(now) {
+  for (const [key, session] of sessions) if (session.expires <= now) sessions.delete(key);
+  for (const [key, attempt] of attempts) if (attempt.until <= now) attempts.delete(key);
+  for (const [key, cached] of verifiedSupabaseTokens) if (cached.expires <= now) verifiedSupabaseTokens.delete(key);
+  for (const [key, cached] of deviceAuthCache) if (cached.expires <= now) deviceAuthCache.delete(key);
+  for (const [key, bucket] of rateBuckets) if (bucket.resetAt <= now) rateBuckets.delete(key);
+}
+setInterval(() => prune(Date.now()), 60_000).unref();
+
+async function verifySupabaseUser(req) {
+  const token = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '')?.[1];
+  if (!token || !hasSupabasePublic()) return null;
+  const cached = verifiedSupabaseTokens.get(token);
+  if (cached && cached.expires > Date.now()) return cached.user;
+  try {
+    const response = await fetch(SUPABASE_URL + '/auth/v1/user', {
+      headers: { apikey: SUPABASE_PUBLISHABLE_KEY, Authorization: 'Bearer ' + token },
+      signal: AbortSignal.timeout(4500),
+      redirect: 'error'
+    });
+    if (!response.ok) return null;
+    const user = await response.json();
+    if (!user?.id) return null;
+    if (verifiedSupabaseTokens.size > 256) verifiedSupabaseTokens.clear();
+    const record = { id: user.id, email: user.email || '', token };
+    verifiedSupabaseTokens.set(token, { user: record, expires: Date.now() + 30_000 });
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+async function supabaseRest(restPath, { method = 'GET', body, userToken, prefer, requireServiceRole = false } = {}) {
+  if (!isConfigured(SUPABASE_URL)) throw new Error('SUPABASE_URL is not configured');
+  const useServiceRole = hasServiceRole();
+  if (requireServiceRole && !useServiceRole) {
+    throw Object.assign(new Error('SUPABASE_SERVICE_ROLE_KEY is required for this operation.'), { statusCode: 503 });
+  }
+  const apiKey = useServiceRole ? SUPABASE_SERVICE_ROLE_KEY : SUPABASE_PUBLISHABLE_KEY;
+  const bearer = useServiceRole ? SUPABASE_SERVICE_ROLE_KEY : userToken;
+  if (!isConfigured(apiKey) || !bearer) {
+    throw Object.assign(new Error('Supabase credentials are missing. Set SUPABASE_SERVICE_ROLE_KEY.'), { statusCode: 503 });
+  }
+  const headers = { apikey: apiKey, Authorization: 'Bearer ' + bearer };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (prefer) headers.Prefer = prefer;
+
+  const response = await fetch(SUPABASE_URL + '/rest/v1/' + restPath, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(5000),
+    redirect: 'error'
+  });
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '');
+    throw new Error(`Supabase REST ${response.status}: ${detail || response.statusText}`);
+  }
+  const text = await response.text();
+  return text ? JSON.parse(text) : null;
+}
+
+function clampAngle(value, min = 20, max = 160) {
+  const num = Math.round(Number(value));
+  if (!Number.isFinite(num)) return 45;
+  return Math.min(max, Math.max(min, num));
+}
+
+function sanitizeDevice(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    device_id: row.device_id,
+    device_name: row.device_name || 'Solar Tracker',
+    chip_id: row.chip_id || null,
+    device_url: row.device_url || '',
+    firmware_version: row.firmware_version || null,
+    ip_address: row.ip_address || null,
+    wifi_ssid: row.wifi_ssid || null,
+    wifi_rssi_dbm: Number.isFinite(Number(row.wifi_rssi_dbm)) ? Number(row.wifi_rssi_dbm) : null,
+    control_mode: row.control_mode || 'auto',
+    target_angle: Number.isFinite(Number(row.target_angle)) ? Number(row.target_angle) : 45,
+    is_connected: Boolean(row.is_connected),
+    last_seen_at: row.last_seen_at || null,
+    last_online_at: row.last_online_at || row.last_seen_at || null,
+    created_at: row.created_at || null,
+    updated_at: row.updated_at || null
+  };
+}
+
+function hashSecret(secret, saltHex = randomBytes(16).toString('hex')) {
+  const derived = scryptSync(secret, saltHex, 32).toString('hex');
+  return { saltHex, hashHex: derived };
+}
+
+function verifySecretHash(rawSecret, saltHex, expectedHashHex) {
+  if (!rawSecret || !saltHex || !expectedHashHex) return false;
+  const derived = scryptSync(String(rawSecret), saltHex, 32);
+  const expected = Buffer.from(expectedHashHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return timingSafeEqual(derived, expected);
+}
+
+async function verifyDeviceCredential(deviceId, rawSecret) {
+  if (!deviceId || !rawSecret || !hasServiceRole()) return null;
+  const cached = deviceAuthCache.get(deviceId);
+  if (cached && cached.expires > Date.now()) {
+    return verifySecretHash(rawSecret, cached.salt, cached.hash)
+      ? { userId: cached.userId, deviceId }
+      : null;
+  }
+  const rows = await supabaseRest(
+    `device_credentials?device_id=eq.${encodeURIComponent(deviceId)}&revoked_at=is.null&select=user_id,device_id,secret_salt,secret_hash&limit=1`,
+    { requireServiceRole: true }
+  );
+  const row = rows?.[0];
+  if (!row) return null;
+  deviceAuthCache.set(deviceId, {
+    userId: row.user_id,
+    salt: row.secret_salt,
+    hash: row.secret_hash,
+    expires: Date.now() + 60_000
+  });
+  if (!verifySecretHash(rawSecret, row.secret_salt, row.secret_hash)) return null;
+
+  const now = Date.now();
+  if (now - (lastAuthTouch.get(deviceId) || 0) > 300_000) {
+    lastAuthTouch.set(deviceId, now);
+    supabaseRest(
+      `device_credentials?user_id=eq.${encodeURIComponent(row.user_id)}&device_id=eq.${encodeURIComponent(deviceId)}`,
+      { method: 'PATCH', body: { last_auth_at: new Date(now).toISOString() }, requireServiceRole: true }
+    ).catch(() => {});
+  }
+  return { userId: row.user_id, deviceId };
+}
+
+function mapTelemetryRow(userId, deviceId, data) {
+  const angle = Number.isFinite(Number(data.servo_angle)) ? Number(data.servo_angle)
+    : Number.isFinite(Number(data.angle)) ? Number(data.angle) : 45;
+  const mode = ['auto', 'manual'].includes(data.control_mode) ? data.control_mode
+    : ['auto', 'manual'].includes(data.mode) ? data.mode : 'auto';
+
+  const panelVolts = Number.isFinite(Number(data.panelVolts)) ? Number(data.panelVolts)
+    : Number.isFinite(Number(data.solar_voltage)) ? Number(data.solar_voltage) : null;
+  const panelAmps = Number.isFinite(Number(data.panelAmps)) ? Number(data.panelAmps)
+    : Number.isFinite(Number(data.solar_current)) ? Number(data.solar_current) : null;
+  const panelWatts = Number.isFinite(Number(data.panelWatts)) ? Number(data.panelWatts)
+    : Number.isFinite(Number(data.solar_power)) ? Number(data.solar_power)
+      : (panelVolts !== null && panelAmps !== null ? panelVolts * panelAmps : null);
+
+  const batteryVolts = Number.isFinite(Number(data.batteryVolts)) ? Number(data.batteryVolts)
+    : Number.isFinite(Number(data.battery_voltage)) ? Number(data.battery_voltage) : null;
+  const batteryAmps = Number.isFinite(Number(data.batteryAmps)) ? Number(data.batteryAmps)
+    : Number.isFinite(Number(data.battery_current)) ? Number(data.battery_current) : null;
+  const batteryWatts = Number.isFinite(Number(data.batteryWatts)) ? Number(data.batteryWatts)
+    : Number.isFinite(Number(data.battery_power)) ? Number(data.battery_power)
+      : (batteryVolts !== null && batteryAmps !== null ? batteryVolts * batteryAmps : null);
+
+  const eastBool = typeof data.eastLightDetected === 'boolean' ? data.eastLightDetected
+    : typeof data.east_light_detected === 'boolean' ? data.east_light_detected : null;
+  const westBool = typeof data.westLightDetected === 'boolean' ? data.westLightDetected
+    : typeof data.west_light_detected === 'boolean' ? data.west_light_detected : null;
+
+  const upperLdr = Number.isFinite(Number(data.upperLdr)) ? Number(data.upperLdr)
+    : Number.isFinite(Number(data.upper_ldr)) ? Number(data.upper_ldr)
+      : Number.isFinite(Number(data.east)) ? Number(data.east)
+        : eastBool !== null ? (eastBool ? 1 : 0) : null;
+  const lowerLdr = Number.isFinite(Number(data.lowerLdr)) ? Number(data.lowerLdr)
+    : Number.isFinite(Number(data.lower_ldr)) ? Number(data.lower_ldr)
+      : Number.isFinite(Number(data.west)) ? Number(data.west)
+        : westBool !== null ? (westBool ? 1 : 0) : null;
+
+  return {
+    user_id: userId,
+    device_id: deviceId,
+    servo_angle: Math.min(180, Math.max(0, Math.round(angle))),
+    upper_ldr: upperLdr,
+    lower_ldr: lowerLdr,
+    east_light_detected: eastBool,
+    west_light_detected: westBool,
+    solar_voltage: panelVolts,
+    solar_current: panelAmps,
+    solar_power: panelWatts,
+    solar_shunt_mv: Number.isFinite(Number(data.panelShuntMv)) ? Number(data.panelShuntMv) : null,
+    battery_voltage: batteryVolts,
+    battery_current: batteryAmps,
+    battery_power: batteryWatts,
+    battery_shunt_mv: Number.isFinite(Number(data.batteryShuntMv)) ? Number(data.batteryShuntMv) : null,
+    battery_percent: Number.isFinite(Number(data.batteryPercent)) ? Number(data.batteryPercent) : null,
+    wifi_rssi_dbm: Number.isFinite(Number(data.wifiRssiDbm)) ? Number(data.wifiRssiDbm) : null,
+    uptime_seconds: Number.isFinite(Number(data.uptimeSeconds)) ? Number(data.uptimeSeconds) : null,
+    control_mode: mode,
+    recorded_at: new Date().toISOString()
+  };
+}
+
+async function logDeviceEvent(userId, deviceId, eventType, severity, message, metadata = {}) {
+  if (!hasServiceRole()) return;
+  await supabaseRest('device_events', {
+    method: 'POST',
+    body: { user_id: userId, device_id: deviceId, event_type: eventType, severity, message, metadata },
+    requireServiceRole: true
+  }).catch(() => {});
+}
+
+async function createDeviceAlert(userId, deviceId, alertType, severity, title, message) {
+  if (!hasServiceRole()) return;
+  await supabaseRest('device_alerts', {
+    method: 'POST',
+    body: { user_id: userId, device_id: deviceId, alert_type: alertType, severity, title, message },
+    requireServiceRole: true
+  }).catch(() => {});
+}
+
+// ============================================================================
+// MQTT OVER TLS BRIDGE (HiveMQ Cloud / EMQX Cloud / TLS Broker on port 8883)
+// ============================================================================
+let mqttClient = null;
+let mqttConnected = false;
+
+function normalizeMqttBrokerUrl(raw) {
+  if (!raw) return '';
+  let val = String(raw).trim();
+  if (!/^[a-z]+:\/\//i.test(val)) {
+    val = 'mqtts://' + val + (val.includes(':') ? '' : ':8883');
+  }
+  return val;
+}
+
+function getMqttConnectionDetails() {
+  const normalized = normalizeMqttBrokerUrl(MQTT_BROKER_URL);
+  if (!normalized) return null;
+  const parsed = new URL(normalized);
+  return {
+    url: normalized,
+    host: parsed.hostname,
+    port: Number(parsed.port) || (parsed.protocol === 'mqtts:' ? 8883 : 1883),
+    tls: parsed.protocol === 'mqtts:'
+  };
+}
+
+async function handleMqttMessage(topic, payloadBuffer) {
+  if (!payloadBuffer || payloadBuffer.length > 8192) return;
+  const match = /^solstice\/v1\/devices\/([a-zA-Z0-9_-]{2,64})\/(telemetry|status|ack|events)$/.exec(topic);
+  if (!match) return;
+  const [, deviceId, kind] = match;
+
+  let payload;
+  try {
+    payload = JSON.parse(payloadBuffer.toString('utf8'));
+  } catch {
+    return;
+  }
+  if (!payload || typeof payload !== 'object') return;
+
+  const auth = await verifyDeviceCredential(deviceId, payload.deviceSecret);
+  if (!auth) return;
+  const { userId } = auth;
+  const nowIso = new Date().toISOString();
+
+  if (kind === 'telemetry') {
+    const existingRows = await supabaseRest(
+      `user_esp_devices?user_id=eq.${encodeURIComponent(userId)}&device_id=eq.${encodeURIComponent(deviceId)}&select=is_connected`,
+      { requireServiceRole: true }
+    ).catch(() => []);
+    const wasOnline = Boolean(existingRows?.[0]?.is_connected);
+
+    const row = mapTelemetryRow(userId, deviceId, payload);
+    await supabaseRest('esp_telemetry', { method: 'POST', body: row, requireServiceRole: true });
+
+    const devicePatch = {
+      is_connected: true,
+      last_seen_at: nowIso,
+      last_online_at: nowIso,
+      control_mode: row.control_mode,
+      target_angle: clampAngle(row.servo_angle)
+    };
+    if (typeof payload.wifiSsid === 'string' && payload.wifiSsid.length <= 64) devicePatch.wifi_ssid = payload.wifiSsid;
+    if (typeof payload.ipAddress === 'string' && payload.ipAddress.length <= 64) devicePatch.ip_address = payload.ipAddress;
+    if (typeof payload.firmwareVersion === 'string' && payload.firmwareVersion.length <= 32) devicePatch.firmware_version = payload.firmwareVersion;
+    if (Number.isFinite(Number(row.wifi_rssi_dbm))) devicePatch.wifi_rssi_dbm = Math.round(Number(row.wifi_rssi_dbm));
+
+    await supabaseRest(
+      `user_esp_devices?user_id=eq.${encodeURIComponent(userId)}&device_id=eq.${encodeURIComponent(deviceId)}`,
+      { method: 'PATCH', body: devicePatch, requireServiceRole: true }
+    );
+
+    if (!wasOnline) {
+      await logDeviceEvent(userId, deviceId, 'online', 'info', 'Device came online via MQTT TLS.', {
+        wifiSsid: devicePatch.wifi_ssid || null,
+        ipAddress: devicePatch.ip_address || null
+      });
+    }
+
+    if (Number.isFinite(row.battery_percent)) {
+      const cfgRows = await supabaseRest(
+        `device_configs?user_id=eq.${encodeURIComponent(userId)}&device_id=eq.${encodeURIComponent(deviceId)}&select=low_battery_threshold`,
+        { requireServiceRole: true }
+      ).catch(() => []);
+      const threshold = Number(cfgRows?.[0]?.low_battery_threshold ?? 20);
+      if (row.battery_percent <= threshold && Date.now() - (lastLowBatteryAlert.get(deviceId) || 0) > 900_000) {
+        lastLowBatteryAlert.set(deviceId, Date.now());
+        await createDeviceAlert(
+          userId,
+          deviceId,
+          'low_battery',
+          'warning',
+          'Low Battery Warning',
+          `Battery level dropped to ${Math.round(row.battery_percent)}% on ${deviceId}.`
+        );
+      }
+    }
+    return;
+  }
+
+  if (kind === 'status') {
+    const isOnline = payload.online !== false;
+    const existingRows = await supabaseRest(
+      `user_esp_devices?user_id=eq.${encodeURIComponent(userId)}&device_id=eq.${encodeURIComponent(deviceId)}&select=is_connected`,
+      { requireServiceRole: true }
+    ).catch(() => []);
+    const wasOnline = Boolean(existingRows?.[0]?.is_connected);
+
+    const patch = { is_connected: isOnline, last_seen_at: nowIso };
+    if (isOnline) patch.last_online_at = nowIso;
+    if (typeof payload.wifiSsid === 'string') patch.wifi_ssid = payload.wifiSsid.slice(0, 64);
+    if (typeof payload.ipAddress === 'string') patch.ip_address = payload.ipAddress.slice(0, 64);
+    if (Number.isFinite(Number(payload.wifiRssiDbm))) patch.wifi_rssi_dbm = Math.round(Number(payload.wifiRssiDbm));
+    if (typeof payload.firmwareVersion === 'string') patch.firmware_version = payload.firmwareVersion.slice(0, 32);
+
+    await supabaseRest(
+      `user_esp_devices?user_id=eq.${encodeURIComponent(userId)}&device_id=eq.${encodeURIComponent(deviceId)}`,
+      { method: 'PATCH', body: patch, requireServiceRole: true }
+    );
+
+    if (isOnline && !wasOnline) {
+      await logDeviceEvent(userId, deviceId, 'online', 'info', 'Device connected to Solstice Cloud.', patch);
+    } else if (!isOnline && wasOnline) {
+      const reason = payload.reason || 'disconnected';
+      await logDeviceEvent(userId, deviceId, 'offline', 'warning', `Device went offline (${reason}).`, { reason });
+      await createDeviceAlert(userId, deviceId, 'device_offline', 'warning', 'Device Offline', `${deviceId} disconnected (${reason}).`);
+    }
+    return;
+  }
+
+  if (kind === 'ack') {
+    const commandId = typeof payload.commandId === 'string' ? payload.commandId : '';
+    if (!commandId) return;
+    const ok = payload.ok !== false;
+    await supabaseRest(
+      `device_commands?id=eq.${encodeURIComponent(commandId)}&user_id=eq.${encodeURIComponent(userId)}`,
+      {
+        method: 'PATCH',
+        body: {
+          status: ok ? 'acknowledged' : 'failed',
+          acknowledged_at: nowIso,
+          error_message: ok ? null : String(payload.error || 'Rejected by firmware').slice(0, 200)
+        },
+        requireServiceRole: true
+      }
+    );
+    return;
+  }
+
+  if (kind === 'events') {
+    const eventType = String(payload.eventType || 'device_event').slice(0, 64);
+    const severity = ['info', 'warning', 'critical'].includes(payload.severity) ? payload.severity : 'info';
+    const message = String(payload.message || eventType).slice(0, 240);
+    await logDeviceEvent(userId, deviceId, eventType, severity, message, payload.metadata || {});
+  }
+}
+
+function startMqttBridge() {
+  const details = getMqttConnectionDetails();
+  if (!details) return;
+  const clientId = 'solstice-backend-' + randomBytes(6).toString('hex');
+  mqttClient = mqtt.connect(details.url, {
+    clientId,
+    username: MQTT_USERNAME || undefined,
+    password: MQTT_PASSWORD || undefined,
+    rejectUnauthorized: true,
+    clean: true,
+    reconnectPeriod: 4000,
+    connectTimeout: 10000
+  });
+
+  mqttClient.on('connect', () => {
+    mqttConnected = true;
+    console.log(`MQTT TLS bridge connected to ${details.host}:${details.port}`);
+    mqttClient.subscribe('solstice/v1/devices/+/telemetry', { qos: 0 });
+    mqttClient.subscribe('solstice/v1/devices/+/status', { qos: 1 });
+    mqttClient.subscribe('solstice/v1/devices/+/ack', { qos: 1 });
+    mqttClient.subscribe('solstice/v1/devices/+/events', { qos: 1 });
+  });
+
+  mqttClient.on('reconnect', () => { mqttConnected = false; });
+  mqttClient.on('close', () => { mqttConnected = false; });
+  mqttClient.on('error', err => {
+    mqttConnected = false;
+    console.warn('MQTT bridge error:', err?.message || err);
+  });
+  mqttClient.on('message', (topic, message) => {
+    handleMqttMessage(topic, message).catch(err => {
+      console.warn('MQTT message handler error:', err?.message || err);
+    });
+  });
+}
+
+function publishMqtt(topic, payload, qos = 1) {
+  return new Promise((resolve, reject) => {
+    if (!mqttClient || !mqttConnected) {
+      return reject(new Error('MQTT broker is not connected'));
+    }
+    mqttClient.publish(topic, JSON.stringify(payload), { qos }, err => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+// Watchdog: marks MQTT devices offline if no heartbeat/telemetry arrives within 45s
+setInterval(async () => {
+  if (!hasServiceRole()) return;
+  try {
+    const cutoff = new Date(Date.now() - 45_000).toISOString();
+    const staleDevices = await supabaseRest(
+      `user_esp_devices?is_connected=eq.true&chip_id=not.is.null&last_seen_at=lt.${encodeURIComponent(cutoff)}&select=user_id,device_id,device_name`,
+      { requireServiceRole: true }
+    );
+    if (!Array.isArray(staleDevices)) return;
+    for (const dev of staleDevices) {
+      await supabaseRest(
+        `user_esp_devices?user_id=eq.${encodeURIComponent(dev.user_id)}&device_id=eq.${encodeURIComponent(dev.device_id)}`,
+        { method: 'PATCH', body: { is_connected: false }, requireServiceRole: true }
+      );
+      await logDeviceEvent(dev.user_id, dev.device_id, 'offline', 'warning', 'Device timed out (no telemetry for 45s).');
+      await createDeviceAlert(dev.user_id, dev.device_id, 'device_offline', 'warning', 'Device Offline', `${dev.device_name || dev.device_id} stopped sending telemetry.`);
+    }
+  } catch { /* ignore transient watchdog error */ }
+}, 15_000).unref();
+
+// ============================================================================
+// LEGACY LOCAL HTTP BRIDGE SUPPORT (Preserved for existing local setups)
+// ============================================================================
 async function deviceRequest(targetUrl, path, authorization, command, timeoutMs = 2300) {
   const base = (targetUrl || defaultDevice)?.href?.replace(/\/+$/, '');
   if (!base) throw new Error('No ESP8266 device URL configured');
@@ -174,125 +678,6 @@ async function getReading(response) {
     throw new Error('Unexpected ESP8266 status');
   }
   return data;
-}
-
-function prune(now) {
-  for (const [key, session] of sessions) if (session.expires <= now) sessions.delete(key);
-  for (const [key, attempt] of attempts) if (attempt.until <= now) attempts.delete(key);
-  for (const [key, cached] of verifiedSupabaseTokens) if (cached.expires <= now) verifiedSupabaseTokens.delete(key);
-}
-setInterval(() => prune(Date.now()), 60_000).unref();
-
-async function verifySupabaseUser(req) {
-  const token = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '')?.[1];
-  if (!token || !hasSupabasePublic()) return null;
-  const cached = verifiedSupabaseTokens.get(token);
-  if (cached && cached.expires > Date.now()) return cached.user;
-  try {
-    const response = await fetch(SUPABASE_URL + '/auth/v1/user', {
-      headers: { apikey: SUPABASE_PUBLISHABLE_KEY, Authorization: 'Bearer ' + token },
-      signal: AbortSignal.timeout(4000),
-      redirect: 'error'
-    });
-    if (!response.ok) return null;
-    const user = await response.json();
-    if (!user?.id) return null;
-    if (verifiedSupabaseTokens.size > 256) verifiedSupabaseTokens.clear();
-    const record = { id: user.id, email: user.email || '', token };
-    verifiedSupabaseTokens.set(token, { user: record, expires: Date.now() + 30_000 });
-    return record;
-  } catch {
-    return null;
-  }
-}
-
-// Execute a Supabase PostgREST call using service_role on the server (or user JWT fallback for user-scoped operations).
-async function supabaseRest(restPath, { method = 'GET', body, userToken, prefer } = {}) {
-  if (!isConfigured(SUPABASE_URL)) throw new Error('SUPABASE_URL is not configured');
-  const useServiceRole = hasServiceRole();
-  const apiKey = useServiceRole ? SUPABASE_SERVICE_ROLE_KEY : SUPABASE_PUBLISHABLE_KEY;
-  const bearer = useServiceRole ? SUPABASE_SERVICE_ROLE_KEY : userToken;
-  if (!isConfigured(apiKey) || !bearer) {
-    throw new Error('Supabase server credentials are missing. Set SUPABASE_SERVICE_ROLE_KEY.');
-  }
-  const headers = {
-    apikey: apiKey,
-    Authorization: 'Bearer ' + bearer
-  };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
-  if (prefer) headers.Prefer = prefer;
-  const response = await fetch(SUPABASE_URL + '/rest/v1/' + restPath, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(4000),
-    redirect: 'error'
-  });
-  if (!response.ok) {
-    const detail = await response.text().catch(() => '');
-    throw new Error(`Supabase REST ${response.status}: ${detail || response.statusText}`);
-  }
-  const text = await response.text();
-  return text ? JSON.parse(text) : null;
-}
-
-function sanitizeDevice(row) {
-  if (!row) return null;
-  return {
-    id: row.id,
-    device_id: row.device_id,
-    device_url: row.device_url || '',
-    control_mode: row.control_mode,
-    target_angle: row.target_angle,
-    is_connected: Boolean(row.is_connected),
-    last_seen_at: row.last_seen_at
-  };
-}
-
-function clampAngle(value, min = 20, max = 160) {
-  const num = Math.round(Number(value));
-  if (!Number.isFinite(num)) return 45;
-  return Math.min(max, Math.max(min, num));
-}
-
-function mapTelemetryRow(userId, deviceId, data) {
-  const solarPower = Number.isFinite(data.panelWatts)
-    ? data.panelWatts
-    : (Number.isFinite(data.panelVolts) && Number.isFinite(data.panelAmps) ? data.panelVolts * data.panelAmps : null);
-  const batteryPower = Number.isFinite(data.batteryWatts)
-    ? data.batteryWatts
-    : (Number.isFinite(data.batteryVolts) && Number.isFinite(data.batteryAmps) ? data.batteryVolts * data.batteryAmps : null);
-  const upperLdr = Number.isFinite(data.upperLdr) ? data.upperLdr
-    : Number.isFinite(data.upper_ldr) ? data.upper_ldr
-      : Number.isFinite(data.east) ? data.east
-        : typeof data.eastLightDetected === 'boolean' ? (data.eastLightDetected ? 1 : 0) : null;
-  const lowerLdr = Number.isFinite(data.lowerLdr) ? data.lowerLdr
-    : Number.isFinite(data.lower_ldr) ? data.lower_ldr
-      : Number.isFinite(data.west) ? data.west
-        : typeof data.westLightDetected === 'boolean' ? (data.westLightDetected ? 1 : 0) : null;
-
-  return {
-    user_id: userId,
-    device_id: deviceId,
-    servo_angle: Math.round(data.angle),
-    upper_ldr: upperLdr,
-    lower_ldr: lowerLdr,
-    east_light_detected: typeof data.eastLightDetected === 'boolean' ? data.eastLightDetected : null,
-    west_light_detected: typeof data.westLightDetected === 'boolean' ? data.westLightDetected : null,
-    solar_voltage: Number.isFinite(data.panelVolts) ? data.panelVolts : null,
-    solar_current: Number.isFinite(data.panelAmps) ? data.panelAmps : null,
-    solar_power: Number.isFinite(solarPower) ? solarPower : null,
-    solar_shunt_mv: Number.isFinite(data.panelShuntMv) ? data.panelShuntMv : null,
-    battery_voltage: Number.isFinite(data.batteryVolts) ? data.batteryVolts : null,
-    battery_current: Number.isFinite(data.batteryAmps) ? data.batteryAmps : null,
-    battery_power: Number.isFinite(batteryPower) ? batteryPower : null,
-    battery_shunt_mv: Number.isFinite(data.batteryShuntMv) ? data.batteryShuntMv : null,
-    battery_percent: Number.isFinite(data.batteryPercent) ? data.batteryPercent : null,
-    wifi_rssi_dbm: Number.isFinite(data.wifiRssiDbm) ? data.wifiRssiDbm : null,
-    uptime_seconds: Number.isFinite(data.uptimeSeconds) ? data.uptimeSeconds : null,
-    control_mode: data.mode,
-    recorded_at: new Date().toISOString()
-  };
 }
 
 async function verifyEspCredentials(targetUrl, username, password) {
@@ -325,21 +710,12 @@ async function fetchUserEspDevice(userId, deviceId, userToken) {
 async function recordTelemetryAndStatus(relay, reading) {
   const nowIso = new Date().toISOString();
   const telemetryRow = mapTelemetryRow(relay.userId, relay.deviceId, reading);
-  await supabaseRest('esp_telemetry', {
-    method: 'POST',
-    body: telemetryRow,
-    userToken: relay.userToken
-  });
+  await supabaseRest('esp_telemetry', { method: 'POST', body: telemetryRow, userToken: relay.userToken });
   await supabaseRest(
     `user_esp_devices?user_id=eq.${encodeURIComponent(relay.userId)}&device_id=eq.${encodeURIComponent(relay.deviceId)}`,
     {
       method: 'PATCH',
-      body: {
-        is_connected: true,
-        last_seen_at: nowIso,
-        control_mode: reading.mode,
-        target_angle: clampAngle(reading.angle)
-      },
+      body: { is_connected: true, last_seen_at: nowIso, last_online_at: nowIso, control_mode: reading.mode, target_angle: clampAngle(reading.angle) },
       userToken: relay.userToken
     }
   );
@@ -351,100 +727,85 @@ async function recordTelemetryAndStatus(relay, reading) {
 
 function registerRelay({ userId, deviceId, targetUrl, authorization, userToken, controlMode, targetAngle }) {
   const key = `${userId}:${deviceId}`;
-  const existing = activeRelays.get(key);
-  const relay = existing || {
-    key,
-    userId,
-    deviceId,
-    inFlight: false,
-    isConnected: true,
-    lastKnownMode: controlMode || 'auto',
-    lastKnownAngle: clampAngle(targetAngle ?? 45),
-    desiredMode: controlMode || 'auto',
-    desiredAngle: clampAngle(targetAngle ?? 45),
-    lastSupabaseSyncAt: 0
+  const relay = activeRelays.get(key) || {
+    key, userId, deviceId, inFlight: false, isConnected: true,
+    lastKnownMode: controlMode || 'auto', lastKnownAngle: clampAngle(targetAngle ?? 45),
+    desiredMode: controlMode || 'auto', desiredAngle: clampAngle(targetAngle ?? 45), lastSupabaseSyncAt: 0
   };
   relay.targetUrl = targetUrl;
   relay.authorization = authorization;
   if (userToken) relay.userToken = userToken;
-  if (controlMode) relay.desiredMode = controlMode;
-  if (Number.isFinite(targetAngle)) relay.desiredAngle = clampAngle(targetAngle);
   activeRelays.set(key, relay);
   return relay;
 }
 
-// 1-second background relay: syncs live ESP8266 telemetry & mode/angle commands with Supabase.
-async function runRelayTick() {
+setInterval(() => {
   for (const relay of activeRelays.values()) {
     if (relay.inFlight) continue;
     relay.inFlight = true;
     (async () => {
       try {
-        // Every tick, check if Supabase desired state changed (when service_role or userToken is valid)
-        if (Date.now() - relay.lastSupabaseSyncAt >= 900) {
-          relay.lastSupabaseSyncAt = Date.now();
-          try {
-            const rows = await supabaseRest(
-              `user_esp_devices?user_id=eq.${encodeURIComponent(relay.userId)}&device_id=eq.${encodeURIComponent(relay.deviceId)}&select=control_mode,target_angle`,
-              { userToken: relay.userToken }
-            );
-            const row = rows?.[0];
-            if (row) {
-              if (row.control_mode && row.control_mode !== relay.lastKnownMode) {
-                const cmdRes = await deviceRequest(relay.targetUrl, '/command', relay.authorization, { mode: row.control_mode }, 1800);
-                await cmdRes.body?.cancel();
-              }
-              if (row.control_mode === 'manual' && Number.isInteger(row.target_angle) && row.target_angle !== relay.lastKnownAngle) {
-                const angRes = await deviceRequest(relay.targetUrl, '/command', relay.authorization, { angle: row.target_angle }, 1800);
-                await angRes.body?.cancel();
-              }
-            }
-          } catch {
-            // Keep polling ESP telemetry even if Supabase desired-state check fails transiently
-          }
-        }
-
         const response = await deviceRequest(relay.targetUrl, '/status', relay.authorization, undefined, 1800);
-        if (!response.ok) {
-          await response.body?.cancel();
-          throw new Error('ESP status HTTP ' + response.status);
-        }
+        if (!response.ok) { await response.body?.cancel(); throw new Error('ESP status HTTP ' + response.status); }
         const reading = await getReading(response);
         await recordTelemetryAndStatus(relay, reading);
       } catch {
         if (relay.isConnected) {
           relay.isConnected = false;
-          try {
-            await supabaseRest(
-              `user_esp_devices?user_id=eq.${encodeURIComponent(relay.userId)}&device_id=eq.${encodeURIComponent(relay.deviceId)}`,
-              {
-                method: 'PATCH',
-                body: { is_connected: false },
-                userToken: relay.userToken
-              }
-            );
-          } catch { /* ignore transient offline status update error */ }
+          supabaseRest(
+            `user_esp_devices?user_id=eq.${encodeURIComponent(relay.userId)}&device_id=eq.${encodeURIComponent(relay.deviceId)}`,
+            { method: 'PATCH', body: { is_connected: false }, userToken: relay.userToken }
+          ).catch(() => {});
         }
       } finally {
         relay.inFlight = false;
       }
     })();
   }
-}
+}, 1000).unref();
 
-setInterval(runRelayTick, 1000).unref();
+// ============================================================================
+// HTTP ROUTER
+// ============================================================================
+function generatePairingCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = randomBytes(8);
+  let out = 'SOL-';
+  for (let i = 0; i < 8; i++) {
+    if (i === 4) out += '-';
+    out += chars[bytes[i] % chars.length];
+  }
+  return out;
+}
 
 async function handle(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const path = url.pathname;
+  const ip = getClientIp(req);
   const next = url.searchParams.get('next') === 'admin' ? 'admin' : 'device';
   const token = /(?:^|;\s*)solstice_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '')?.[1];
   const existing = sessions.get(token);
   const session = existing?.expires > Date.now() ? existing : null;
 
-  if (req.method === 'POST' && req.headers.origin && req.headers.origin !== protocol + '//' + req.headers.host) {
-    return reply(res, 403, 'Open this page directly on your dashboard server.');
+  // Allow hardware ESP8266 POST /api/v2/pairing/claim without a browser Origin header
+  if (req.method === 'POST' && path !== '/api/v2/pairing/claim' && !isOriginAllowed(req)) {
+    return reply(res, 403, 'Invalid request origin.');
   }
+
+  // Health check for Render
+  if (req.method === 'GET' && path === '/healthz') {
+    return json(res, 200, {
+      ok: true,
+      service: 'solstice-cloud-v2',
+      uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+      supabaseConfigured: hasSupabasePublic(),
+      serviceRoleConfigured: hasServiceRole(),
+      mqttConfigured: hasMqttConfig(),
+      mqttConnected
+    });
+  }
+
+  // Static pages & assets
   if (req.method === 'GET' && assets.has(path)) {
     const [body, type] = assets.get(path);
     return reply(res, 200, body, type);
@@ -458,8 +819,10 @@ async function handle(req, res) {
   if (req.method === 'GET' && path === '/admin') {
     return session ? adminPage(res, session) : redirect(res, '/login?next=admin');
   }
+
+  // Legacy local Basic-Auth login/logout
   if (req.method === 'POST' && path === '/login') {
-    const fields = new URLSearchParams(await readBody(req));
+    const fields = new URLSearchParams(await readBody(req, 4096));
     const target = fields.get('next') === 'admin' ? 'admin' : 'device';
     if (!defaultDevice) return loginPage(res, target, 'Set the device URL before signing in.', 503);
     const username = fields.get('username') ?? '';
@@ -467,12 +830,9 @@ async function handle(req, res) {
     if (!username || username.length > 128 || username.includes(':') || !password || password.length > 256) {
       return loginPage(res, target, 'Enter your ESP8266 credentials.', 400);
     }
-    const now = Date.now();
-    prune(now);
-    const ip = req.socket.remoteAddress;
-    const attempt = attempts.get(ip) || { count: 0, until: now + 60_000 };
-    if (++attempt.count > 8) return loginPage(res, target, 'Too many attempts. Try again shortly.', 429);
-    attempts.set(ip, attempt);
+    if (!checkRateLimit('legacy_login', ip, 8, 60_000)) {
+      return loginPage(res, target, 'Too many attempts. Try again shortly.', 429);
+    }
     try {
       const { authorization } = await verifyEspCredentials(defaultDevice, username, password);
       if (sessions.size >= 128) sessions.delete(sessions.keys().next().value);
@@ -491,12 +851,473 @@ async function handle(req, res) {
     return redirect(res, '/');
   }
 
-  // Pair & save ESP8266 credentials for the logged-in Supabase user
+  // ==========================================================================
+  // V2 ESP8266 HARDWARE PAIRING CLAIM (HTTPS, single-use expiring code)
+  // ==========================================================================
+  if (req.method === 'POST' && path === '/api/v2/pairing/claim') {
+    if (!checkRateLimit('pairing_claim', ip, 15, 60_000)) {
+      return json(res, 429, { error: 'Too many pairing attempts. Try again in a minute.' });
+    }
+    if (!hasServiceRole()) {
+      return json(res, 503, { error: 'Server missing SUPABASE_SERVICE_ROLE_KEY for cloud pairing.' });
+    }
+    const payload = await readJsonBody(req);
+    const pairingCode = String(payload?.pairingCode || '').trim().toUpperCase();
+    const rawChipId = String(payload?.chipId || '').trim().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    if (!/^SOL-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(pairingCode)) {
+      return json(res, 400, { error: 'Invalid pairing code format.' });
+    }
+    if (!rawChipId || rawChipId.length < 4 || rawChipId.length > 32) {
+      return json(res, 400, { error: 'Valid ESP8266 chipId is required.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    // Atomic single-use claim: only succeeds if used_at IS NULL and expires_at > now()
+    const claimedSessions = await supabaseRest(
+      `pairing_sessions?pairing_code=eq.${encodeURIComponent(pairingCode)}&used_at=is.null&expires_at=gt.${encodeURIComponent(nowIso)}`,
+      {
+        method: 'PATCH',
+        body: { used_at: nowIso },
+        prefer: 'return=representation',
+        requireServiceRole: true
+      }
+    );
+    const sessionRow = claimedSessions?.[0];
+    if (!sessionRow) {
+      return json(res, 404, { error: 'Pairing code is invalid, expired, or already used.' });
+    }
+
+    const userId = sessionRow.user_id;
+    // Reuse existing permanent device_id if this chipId or target_device_id already belongs to user
+    let deviceId = sessionRow.target_device_id || '';
+    if (!deviceId) {
+      const existingChip = await supabaseRest(
+        `user_esp_devices?user_id=eq.${encodeURIComponent(userId)}&chip_id=eq.${encodeURIComponent(rawChipId)}&select=device_id&limit=1`,
+        { requireServiceRole: true }
+      );
+      deviceId = existingChip?.[0]?.device_id || ('esp-' + rawChipId);
+    }
+
+    const deviceSecret = randomBytes(24).toString('base64url');
+    const { saltHex, hashHex } = hashSecret(deviceSecret);
+    const mqttDetails = getMqttConnectionDetails();
+
+    await supabaseRest('user_esp_devices?on_conflict=user_id,device_id', {
+      method: 'POST',
+      body: {
+        user_id: userId,
+        device_id: deviceId,
+        device_name: sessionRow.device_name || 'Solar Tracker',
+        chip_id: rawChipId,
+        firmware_version: typeof payload.firmwareVersion === 'string' ? payload.firmwareVersion.slice(0, 32) : '2.0.0',
+        ip_address: typeof payload.ipAddress === 'string' ? payload.ipAddress.slice(0, 64) : null,
+        wifi_ssid: typeof payload.wifiSsid === 'string' ? payload.wifiSsid.slice(0, 64) : null,
+        wifi_rssi_dbm: Number.isFinite(Number(payload.wifiRssiDbm)) ? Math.round(Number(payload.wifiRssiDbm)) : null,
+        is_connected: true,
+        last_seen_at: nowIso,
+        last_online_at: nowIso
+      },
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      requireServiceRole: true
+    });
+
+    await supabaseRest('device_credentials?on_conflict=user_id,device_id', {
+      method: 'POST',
+      body: {
+        user_id: userId,
+        device_id: deviceId,
+        secret_salt: saltHex,
+        secret_hash: hashHex,
+        mqtt_client_id: deviceId,
+        revoked_at: null,
+        last_auth_at: nowIso
+      },
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      requireServiceRole: true
+    });
+    deviceAuthCache.delete(deviceId);
+
+    const cfgRows = await supabaseRest('device_configs?on_conflict=user_id,device_id', {
+      method: 'POST',
+      body: { user_id: userId, device_id: deviceId },
+      prefer: 'resolution=merge-duplicates,return=representation',
+      requireServiceRole: true
+    });
+    const cfg = cfgRows?.[0] || { min_angle: 20, max_angle: 160, step_angle: 5, telemetry_interval_ms: 2000, ldr_active_low: true };
+
+    await supabaseRest(
+      `pairing_sessions?id=eq.${encodeURIComponent(sessionRow.id)}`,
+      { method: 'PATCH', body: { claimed_device_id: deviceId }, requireServiceRole: true }
+    );
+
+    await logDeviceEvent(userId, deviceId, 'paired', 'info', `Paired ESP8266 (${deviceId}) via one-time code.`, {
+      chipId: rawChipId,
+      wifiSsid: payload.wifiSsid || null
+    });
+
+    return json(res, 200, {
+      ok: true,
+      deviceId,
+      deviceName: sessionRow.device_name || 'Solar Tracker',
+      deviceSecret,
+      mqttConfigured: Boolean(mqttDetails),
+      mqttBrokerHost: mqttDetails?.host || '',
+      mqttBrokerPort: mqttDetails?.port || 8883,
+      mqttTls: mqttDetails?.tls ?? true,
+      mqttUsername: MQTT_DEVICE_USERNAME,
+      mqttPassword: MQTT_DEVICE_PASSWORD,
+      topicPrefix: `solstice/v1/devices/${deviceId}`,
+      config: {
+        minAngle: cfg.min_angle,
+        maxAngle: cfg.max_angle,
+        stepAngle: cfg.step_angle,
+        telemetryIntervalMs: cfg.telemetry_interval_ms,
+        ldrActiveLow: cfg.ldr_active_low
+      }
+    });
+  }
+
+  // ==========================================================================
+  // V2 AUTHENTICATED USER CLOUD ENDPOINTS
+  // ==========================================================================
+  if (path.startsWith('/api/v2/')) {
+    const user = await verifySupabaseUser(req);
+    if (!user) return json(res, 401, { error: 'Supabase account sign-in required' });
+
+    // 1. Create temporary single-use pairing code
+    if (req.method === 'POST' && path === '/api/v2/pairing/create') {
+      if (!checkRateLimit('pairing_create', user.id, 15, 60_000)) {
+        return json(res, 429, { error: 'Too many pairing codes created. Wait a moment.' });
+      }
+      const payload = await readJsonBody(req);
+      const deviceName = String(payload?.deviceName || 'Solar Tracker').trim().slice(0, 64) || 'Solar Tracker';
+      const targetDeviceId = payload?.targetDeviceId ? String(payload.targetDeviceId).trim() : null;
+      if (targetDeviceId && !/^[a-zA-Z0-9_-]{2,64}$/.test(targetDeviceId)) {
+        return json(res, 400, { error: 'Invalid target device ID.' });
+      }
+
+      await supabaseRest('user_profiles?on_conflict=id', {
+        method: 'POST',
+        body: { id: user.id, email: user.email || '' },
+        prefer: 'resolution=merge-duplicates,return=minimal',
+        userToken: user.token
+      });
+
+      const pairingCode = generatePairingCode();
+      const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+      await supabaseRest('pairing_sessions', {
+        method: 'POST',
+        body: {
+          user_id: user.id,
+          pairing_code: pairingCode,
+          device_name: deviceName,
+          target_device_id: targetDeviceId,
+          expires_at: expiresAt
+        },
+        userToken: user.token
+      });
+
+      return json(res, 200, {
+        pairingCode,
+        expiresAt,
+        deviceName,
+        cloudUrl: getEffectiveOrigin(req),
+        mqttReady: hasMqttConfig()
+      });
+    }
+
+    // 2. Check pairing session claim status
+    const pairingStatusMatch = /^\/api\/v2\/pairing\/([A-Z0-9-]+)\/status$/i.exec(path);
+    if (req.method === 'GET' && pairingStatusMatch) {
+      const code = pairingStatusMatch[1].toUpperCase();
+      const rows = await supabaseRest(
+        `pairing_sessions?user_id=eq.${encodeURIComponent(user.id)}&pairing_code=eq.${encodeURIComponent(code)}&select=*&limit=1`,
+        { userToken: user.token }
+      );
+      const row = rows?.[0];
+      if (!row) return json(res, 404, { error: 'Pairing code not found' });
+
+      let device = null;
+      if (row.claimed_device_id) {
+        const devRows = await supabaseRest(
+          `user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(row.claimed_device_id)}&select=*&limit=1`,
+          { userToken: user.token }
+        );
+        device = sanitizeDevice(devRows?.[0]);
+      }
+
+      const expired = !row.used_at && new Date(row.expires_at).getTime() <= Date.now();
+      return json(res, 200, {
+        status: row.used_at ? 'claimed' : expired ? 'expired' : 'pending',
+        claimedDeviceId: row.claimed_device_id || null,
+        expiresAt: row.expires_at,
+        device
+      });
+    }
+
+    // 3. Dashboard overview (devices summary + latest telemetry + alerts + events)
+    if (req.method === 'GET' && path === '/api/v2/dashboard') {
+      const [deviceRows, alertRows, eventRows] = await Promise.all([
+        supabaseRest(`user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&order=updated_at.desc&select=*`, { userToken: user.token }),
+        supabaseRest(`device_alerts?user_id=eq.${encodeURIComponent(user.id)}&order=created_at.desc&limit=25&select=*`, { userToken: user.token }).catch(() => []),
+        supabaseRest(`device_events?user_id=eq.${encodeURIComponent(user.id)}&order=created_at.desc&limit=25&select=*`, { userToken: user.token }).catch(() => [])
+      ]);
+
+      const devices = (deviceRows || []).map(sanitizeDevice);
+      const latestTelemetryByDevice = {};
+      await Promise.all(devices.map(async d => {
+        const tRows = await supabaseRest(
+          `esp_telemetry?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(d.device_id)}&order=recorded_at.desc&limit=1&select=*`,
+          { userToken: user.token }
+        ).catch(() => []);
+        if (tRows?.[0]) latestTelemetryByDevice[d.device_id] = tRows[0];
+      }));
+
+      const onlineCount = devices.filter(d => d.is_connected).length;
+      const alerts = alertRows || [];
+      return json(res, 200, {
+        summary: {
+          total: devices.length,
+          online: onlineCount,
+          offline: devices.length - onlineCount
+        },
+        devices,
+        latestTelemetryByDevice,
+        alerts,
+        unacknowledgedAlertsCount: alerts.filter(a => !a.acknowledged).length,
+        recentEvents: eventRows || [],
+        mqttConfigured: hasMqttConfig(),
+        mqttConnected
+      });
+    }
+
+    // 4. Devices list
+    if (req.method === 'GET' && path === '/api/v2/devices') {
+      const rows = await supabaseRest(
+        `user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&order=updated_at.desc&select=*`,
+        { userToken: user.token }
+      );
+      return json(res, 200, { devices: (rows || []).map(sanitizeDevice) });
+    }
+
+    // 5. Alerts list & acknowledgement
+    if (req.method === 'GET' && path === '/api/v2/alerts') {
+      const rows = await supabaseRest(
+        `device_alerts?user_id=eq.${encodeURIComponent(user.id)}&order=created_at.desc&limit=50&select=*`,
+        { userToken: user.token }
+      );
+      return json(res, 200, { alerts: rows || [] });
+    }
+    if (req.method === 'POST' && path === '/api/v2/alerts/ack-all') {
+      await supabaseRest(
+        `device_alerts?user_id=eq.${encodeURIComponent(user.id)}&acknowledged=eq.false`,
+        { method: 'PATCH', body: { acknowledged: true, acknowledged_at: new Date().toISOString() }, userToken: user.token }
+      );
+      return json(res, 200, { ok: true });
+    }
+    const ackOneMatch = /^\/api\/v2\/alerts\/(\d+)\/ack$/.exec(path);
+    if (req.method === 'POST' && ackOneMatch) {
+      await supabaseRest(
+        `device_alerts?id=eq.${ackOneMatch[1]}&user_id=eq.${encodeURIComponent(user.id)}`,
+        { method: 'PATCH', body: { acknowledged: true, acknowledged_at: new Date().toISOString() }, userToken: user.token }
+      );
+      return json(res, 200, { ok: true });
+    }
+
+    // 6. Device-specific routes (/api/v2/devices/:deviceId[/subroute])
+    const devRouteMatch = /^\/api\/v2\/devices\/([a-zA-Z0-9_-]{2,64})(?:\/(history|events|config|command))?$/.exec(path);
+    if (devRouteMatch) {
+      const [, deviceId, subroute] = devRouteMatch;
+      const owned = await fetchUserEspDevice(user.id, deviceId, user.token);
+      if (!owned) return json(res, 404, { error: 'Device not found or access denied' });
+
+      if (!subroute && req.method === 'GET') {
+        const [telRows, cfgRows, cmdRows, evtRows] = await Promise.all([
+          supabaseRest(`esp_telemetry?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(deviceId)}&order=recorded_at.desc&limit=1&select=*`, { userToken: user.token }),
+          supabaseRest(`device_configs?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(deviceId)}&limit=1&select=*`, { userToken: user.token }).catch(() => []),
+          supabaseRest(`device_commands?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(deviceId)}&order=created_at.desc&limit=10&select=*`, { userToken: user.token }).catch(() => []),
+          supabaseRest(`device_events?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(deviceId)}&order=created_at.desc&limit=15&select=*`, { userToken: user.token }).catch(() => [])
+        ]);
+        return json(res, 200, {
+          device: sanitizeDevice(owned),
+          latestTelemetry: telRows?.[0] || null,
+          config: cfgRows?.[0] || null,
+          recentCommands: cmdRows || [],
+          recentEvents: evtRows || []
+        });
+      }
+
+      if (!subroute && req.method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const deviceName = String(body?.device_name || body?.deviceName || '').trim().slice(0, 64);
+        if (!deviceName) return json(res, 400, { error: 'Device name cannot be empty' });
+        const updated = await supabaseRest(
+          `user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(deviceId)}`,
+          { method: 'PATCH', body: { device_name: deviceName }, prefer: 'return=representation', userToken: user.token }
+        );
+        return json(res, 200, { device: sanitizeDevice(updated?.[0]) });
+      }
+
+      if (!subroute && req.method === 'DELETE') {
+        deviceAuthCache.delete(deviceId);
+        activeRelays.delete(`${user.id}:${deviceId}`);
+        await supabaseRest(
+          `user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(deviceId)}`,
+          { method: 'DELETE', userToken: user.token }
+        );
+        return json(res, 200, { deleted: true });
+      }
+
+      if (subroute === 'history' && req.method === 'GET') {
+        const limit = Math.min(200, Math.max(10, Number(url.searchParams.get('limit')) || 60));
+        const rows = await supabaseRest(
+          `esp_telemetry?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(deviceId)}&order=recorded_at.desc&limit=${limit}&select=*`,
+          { userToken: user.token }
+        );
+        return json(res, 200, { history: rows || [] });
+      }
+
+      if (subroute === 'events' && req.method === 'GET') {
+        const rows = await supabaseRest(
+          `device_events?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(deviceId)}&order=created_at.desc&limit=50&select=*`,
+          { userToken: user.token }
+        );
+        return json(res, 200, { events: rows || [] });
+      }
+
+      if (subroute === 'config' && req.method === 'PUT') {
+        const body = await readJsonBody(req);
+        const minAngle = Math.min(90, Math.max(0, Math.round(Number(body.min_angle ?? 20))));
+        const maxAngle = Math.min(180, Math.max(90, Math.round(Number(body.max_angle ?? 160))));
+        const stepAngle = Math.min(45, Math.max(1, Math.round(Number(body.step_angle ?? 5))));
+        const telemetryMs = Math.min(60000, Math.max(1000, Math.round(Number(body.telemetry_interval_ms ?? 2000))));
+        const ldrActiveLow = body.ldr_active_low !== false;
+        const lowBattery = Math.min(100, Math.max(0, Number(body.low_battery_threshold ?? 20)));
+        if (minAngle >= maxAngle) return json(res, 400, { error: 'min_angle must be less than max_angle' });
+
+        const saved = await supabaseRest('device_configs?on_conflict=user_id,device_id', {
+          method: 'POST',
+          body: {
+            user_id: user.id,
+            device_id: deviceId,
+            min_angle: minAngle,
+            max_angle: maxAngle,
+            step_angle: stepAngle,
+            telemetry_interval_ms: telemetryMs,
+            ldr_active_low: ldrActiveLow,
+            low_battery_threshold: lowBattery
+          },
+          prefer: 'resolution=merge-duplicates,return=representation',
+          userToken: user.token
+        });
+
+        let pushedViaMqtt = false;
+        if (mqttConnected) {
+          await publishMqtt(`solstice/v1/devices/${deviceId}/config`, {
+            minAngle, maxAngle, stepAngle, telemetryIntervalMs: telemetryMs, ldrActiveLow, ts: Date.now()
+          }).then(() => { pushedViaMqtt = true; }).catch(() => {});
+        }
+        return json(res, 200, { config: saved?.[0] || null, pushedViaMqtt });
+      }
+
+      if (subroute === 'command' && req.method === 'POST') {
+        if (!checkRateLimit('device_cmd', `${user.id}:${deviceId}`, 60, 60_000)) {
+          return json(res, 429, { error: 'Command rate limit exceeded. Slow down slightly.' });
+        }
+        const payload = await readJsonBody(req);
+        const hasMode = 'mode' in payload;
+        const hasAngle = 'angle' in payload;
+        const action = payload.action;
+        if (hasMode && !['auto', 'manual'].includes(payload.mode)) {
+          return json(res, 400, { error: 'Invalid mode' });
+        }
+        if (hasAngle && (!Number.isInteger(payload.angle) || payload.angle < 0 || payload.angle > 180)) {
+          return json(res, 400, { error: 'Angle must be an integer between 0 and 180' });
+        }
+        if (!hasMode && !hasAngle && !action) {
+          return json(res, 400, { error: 'Empty command' });
+        }
+
+        const commandType = action ? String(action).slice(0, 32)
+          : hasMode && hasAngle ? 'set_mode_and_angle'
+            : hasMode ? 'set_mode' : 'set_angle';
+
+        const cmdRows = await supabaseRest('device_commands', {
+          method: 'POST',
+          body: {
+            user_id: user.id,
+            device_id: deviceId,
+            command_type: commandType,
+            payload,
+            status: 'pending'
+          },
+          prefer: 'return=representation',
+          userToken: user.token
+        });
+        const cmdRecord = cmdRows?.[0];
+
+        const patch = {};
+        if (hasMode) patch.control_mode = payload.mode;
+        if (hasAngle) patch.target_angle = clampAngle(payload.angle, 0, 180);
+        if (Object.keys(patch).length) {
+          await supabaseRest(
+            `user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(deviceId)}`,
+            { method: 'PATCH', body: patch, userToken: user.token }
+          );
+        }
+
+        // Cloud MQTT TLS delivery (primary path for remote anywhere control)
+        if (mqttConnected && owned.chip_id) {
+          await publishMqtt(`solstice/v1/devices/${deviceId}/command`, {
+            commandId: cmdRecord?.id,
+            ...payload,
+            ts: Date.now()
+          });
+          if (cmdRecord?.id) {
+            await supabaseRest(
+              `device_commands?id=eq.${encodeURIComponent(cmdRecord.id)}`,
+              { method: 'PATCH', body: { status: 'sent' }, userToken: user.token }
+            ).catch(() => {});
+          }
+          return json(res, 200, { acknowledged: true, transport: 'mqtt', commandId: cmdRecord?.id });
+        }
+
+        // Legacy local HTTP Basic Auth fallback if device was paired locally without MQTT
+        if (owned.esp_username && owned.esp_password && (owned.device_url || defaultDevice)) {
+          const authHeader = 'Basic ' + Buffer.from(owned.esp_username + ':' + owned.esp_password).toString('base64');
+          const targetUrl = owned.device_url ? validateDeviceBaseUrl(owned.device_url) : defaultDevice;
+          const espResp = await deviceRequest(targetUrl, '/command', authHeader, payload);
+          if (!espResp.ok) {
+            await espResp.body?.cancel();
+            return json(res, 502, { error: 'ESP8266 rejected command' });
+          }
+          await espResp.body?.cancel();
+          const stResp = await deviceRequest(targetUrl, '/status', authHeader);
+          const reading = stResp.ok ? await getReading(stResp) : null;
+          if (cmdRecord?.id) {
+            await supabaseRest(
+              `device_commands?id=eq.${encodeURIComponent(cmdRecord.id)}`,
+              { method: 'PATCH', body: { status: 'acknowledged', acknowledged_at: new Date().toISOString() }, userToken: user.token }
+            ).catch(() => {});
+          }
+          return json(res, 200, { acknowledged: true, transport: 'http-local', reading });
+        }
+
+        return json(res, 503, { error: 'MQTT broker disconnected or device not yet connected to Solstice Cloud.' });
+      }
+    }
+
+    return json(res, 404, { error: 'Unknown API v2 endpoint' });
+  }
+
+  // ==========================================================================
+  // LEGACY V1 ENDPOINTS (Preserved for compatibility)
+  // ==========================================================================
   if (req.method === 'POST' && path === '/api/device/pair') {
     const user = await verifySupabaseUser(req);
     if (!user) return json(res, 401, { error: 'Supabase account sign-in required' });
 
-    const payload = JSON.parse(await readBody(req));
+    const payload = await readJsonBody(req);
     const deviceId = String(payload?.deviceId || 'solar-tracker-main').trim();
     const espUsername = String(payload?.espUsername || '').trim();
     const espPassword = String(payload?.espPassword || '');
@@ -511,21 +1332,16 @@ async function handle(req, res) {
 
     let targetUrl = defaultDevice;
     if (rawUrl) {
-      try {
-        targetUrl = validateDeviceBaseUrl(rawUrl);
-      } catch (err) {
-        return json(res, 400, { error: err.message });
-      }
+      try { targetUrl = validateDeviceBaseUrl(rawUrl); } catch (err) { return json(res, 400, { error: err.message }); }
     }
     if (!targetUrl) {
-      return json(res, 400, { error: 'Enter the ESP8266 URL/IP (e.g. http://192.168.1.50) or set deviceUrl in config.json.' });
+      return json(res, 400, { error: 'Enter the ESP8266 URL/IP (e.g. http://192.168.1.50) or use Cloud Pairing.' });
     }
 
     try {
       const { authorization, reading } = await verifyEspCredentials(targetUrl, espUsername, espPassword);
       const nowIso = new Date().toISOString();
 
-      // Ensure user_profiles row exists
       await supabaseRest('user_profiles?on_conflict=id', {
         method: 'POST',
         body: { id: user.id, email: user.email || '' },
@@ -536,113 +1352,68 @@ async function handle(req, res) {
       const savedRows = await supabaseRest('user_esp_devices?on_conflict=user_id,device_id', {
         method: 'POST',
         body: {
-          user_id: user.id,
-          device_id: deviceId,
-          esp_username: espUsername,
-          esp_password: espPassword,
-          device_url: targetUrl.href.replace(/\/+$/, ''),
-          control_mode: reading.mode,
-          target_angle: clampAngle(reading.angle),
-          is_connected: true,
-          last_seen_at: nowIso
+          user_id: user.id, device_id: deviceId, esp_username: espUsername, esp_password: espPassword,
+          device_url: targetUrl.href.replace(/\/+$/, ''), control_mode: reading.mode,
+          target_angle: clampAngle(reading.angle), is_connected: true, last_seen_at: nowIso, last_online_at: nowIso
         },
         prefer: 'resolution=merge-duplicates,return=representation',
         userToken: user.token
       });
 
-      const savedDevice = Array.isArray(savedRows) ? savedRows[0] : savedRows;
       const relay = registerRelay({
-        userId: user.id,
-        deviceId,
-        targetUrl,
-        authorization,
-        userToken: user.token,
-        controlMode: reading.mode,
-        targetAngle: clampAngle(reading.angle)
+        userId: user.id, deviceId, targetUrl, authorization, userToken: user.token,
+        controlMode: reading.mode, targetAngle: clampAngle(reading.angle)
       });
       await recordTelemetryAndStatus(relay, reading);
 
-      return json(res, 200, {
-        paired: true,
-        connected: true,
-        device: sanitizeDevice(savedDevice),
-        reading
-      });
+      return json(res, 200, { paired: true, connected: true, device: sanitizeDevice(savedRows?.[0]), reading });
     } catch (err) {
       return json(res, err.statusCode || 502, { error: err.message || 'Could not pair ESP8266 device.' });
     }
   }
 
-  // Automatically reconnect the logged-in user's saved ESP device from Supabase
   if (req.method === 'POST' && path === '/api/device/connect') {
     const user = await verifySupabaseUser(req);
     if (!user) return json(res, 401, { error: 'Supabase account sign-in required' });
 
-    let payload = {};
-    try {
-      const raw = await readBody(req);
-      if (raw) payload = JSON.parse(raw);
-    } catch {
-      return json(res, 400, { error: 'Invalid JSON request body.' });
-    }
-
+    const payload = await readJsonBody(req);
     const deviceRow = await fetchUserEspDevice(user.id, payload?.deviceId, user.token);
     if (!deviceRow) return json(res, 200, { paired: false, connected: false });
 
-    let targetUrl = defaultDevice;
-    if (deviceRow.device_url) {
-      try { targetUrl = validateDeviceBaseUrl(deviceRow.device_url); } catch { /* fall back to defaultDevice */ }
-    }
-    if (!targetUrl) {
+    // If cloud MQTT device (has chip_id and no local esp_username/device_url), return cloud state directly
+    if (deviceRow.chip_id && !deviceRow.esp_username) {
       return json(res, 200, {
         paired: true,
-        connected: false,
-        device: sanitizeDevice(deviceRow),
-        error: 'No ESP8266 deviceUrl configured.'
+        connected: Boolean(deviceRow.is_connected),
+        device: sanitizeDevice(deviceRow)
       });
+    }
+
+    let targetUrl = defaultDevice;
+    if (deviceRow.device_url) {
+      try { targetUrl = validateDeviceBaseUrl(deviceRow.device_url); } catch { /* ignore */ }
+    }
+    if (!targetUrl || !deviceRow.esp_username) {
+      return json(res, 200, { paired: true, connected: Boolean(deviceRow.is_connected), device: sanitizeDevice(deviceRow) });
     }
 
     try {
       const { authorization, reading } = await verifyEspCredentials(targetUrl, deviceRow.esp_username, deviceRow.esp_password);
       const relay = registerRelay({
-        userId: user.id,
-        deviceId: deviceRow.device_id,
-        targetUrl,
-        authorization,
-        userToken: user.token,
-        controlMode: deviceRow.control_mode,
-        targetAngle: deviceRow.target_angle
+        userId: user.id, deviceId: deviceRow.device_id, targetUrl, authorization,
+        userToken: user.token, controlMode: deviceRow.control_mode, targetAngle: deviceRow.target_angle
       });
       await recordTelemetryAndStatus(relay, reading);
       return json(res, 200, {
-        paired: true,
-        connected: true,
-        device: {
-          ...sanitizeDevice(deviceRow),
-          is_connected: true,
-          control_mode: reading.mode,
-          target_angle: clampAngle(reading.angle),
-          last_seen_at: relay.lastSeenAt
-        },
+        paired: true, connected: true,
+        device: { ...sanitizeDevice(deviceRow), is_connected: true, control_mode: reading.mode, target_angle: clampAngle(reading.angle), last_seen_at: relay.lastSeenAt },
         reading
       });
     } catch (err) {
-      try {
-        await supabaseRest(
-          `user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(deviceRow.device_id)}`,
-          { method: 'PATCH', body: { is_connected: false }, userToken: user.token }
-        );
-      } catch { /* ignore */ }
-      return json(res, 200, {
-        paired: true,
-        connected: false,
-        device: { ...sanitizeDevice(deviceRow), is_connected: false },
-        error: err.message || 'ESP8266 is currently offline.'
-      });
+      return json(res, 200, { paired: true, connected: false, device: { ...sanitizeDevice(deviceRow), is_connected: false }, error: err.message });
     }
   }
 
-  // Detach browser dashboard session on logout WITHOUT stopping physical ESP/Arduino tracking
   if (req.method === 'POST' && path === '/api/device/disconnect-view') {
     const user = await verifySupabaseUser(req);
     if (user) {
@@ -665,89 +1436,56 @@ async function handle(req, res) {
   const user = await verifySupabaseUser(req);
   if (!user) return json(res, 401, { error: 'Supabase account sign-in required' });
 
-  let payload = null;
-  if (commandRoute) {
-    payload = JSON.parse(await readBody(req));
-  }
-
+  const payload = commandRoute ? await readJsonBody(req) : null;
   const requestedDeviceId = commandRoute
     ? (payload?.deviceId ? String(payload.deviceId) : undefined)
     : (url.searchParams.get('deviceId') || undefined);
 
-  // Resolve target ESP8266 via active relay, saved Supabase device, or legacy cookie session
-  let relay = requestedDeviceId ? activeRelays.get(`${user.id}:${requestedDeviceId}`) : null;
-  if (!relay) {
-    for (const candidate of activeRelays.values()) {
-      if (candidate.userId === user.id) { relay = candidate; break; }
+  const saved = await fetchUserEspDevice(user.id, requestedDeviceId, user.token);
+  if (!saved) return json(res, 401, { error: 'No paired ESP8266 device found.' });
+
+  if (commandRoute && mqttConnected && saved.chip_id) {
+    // Route legacy /api/command smoothly through MQTT V2 when paired via Cloud
+    const hasMode = 'mode' in (payload ?? {});
+    const hasAngle = 'angle' in (payload ?? {});
+    if (hasMode && !['auto', 'manual'].includes(payload.mode)) return json(res, 400, { error: 'Invalid mode' });
+    if (hasAngle && (!Number.isInteger(payload.angle) || payload.angle < 20 || payload.angle > 160)) return json(res, 400, { error: 'Invalid angle' });
+    const patch = {};
+    if (hasMode) patch.control_mode = payload.mode;
+    if (hasAngle) patch.target_angle = payload.angle;
+    if (Object.keys(patch).length) {
+      await supabaseRest(
+        `user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(saved.device_id)}`,
+        { method: 'PATCH', body: patch, userToken: user.token }
+      );
     }
+    await publishMqtt(`solstice/v1/devices/${saved.device_id}/command`, { ...payload, ts: Date.now() });
+    return json(res, 200, { acknowledged: true, transport: 'mqtt' });
   }
 
-  let authorization = relay?.authorization || session?.authorization || null;
-  let targetUrl = relay?.targetUrl || defaultDevice;
-  let resolvedDeviceId = relay?.deviceId || requestedDeviceId;
+  let relay = activeRelays.get(`${user.id}:${saved.device_id}`);
+  let authorization = relay?.authorization || session?.authorization || (saved.esp_username ? 'Basic ' + Buffer.from(saved.esp_username + ':' + saved.esp_password).toString('base64') : null);
+  let targetUrl = relay?.targetUrl || (saved.device_url ? validateDeviceBaseUrl(saved.device_url) : defaultDevice);
 
   if (!authorization || !targetUrl) {
-    const saved = await fetchUserEspDevice(user.id, requestedDeviceId, user.token);
-    if (saved) {
-      resolvedDeviceId = saved.device_id;
-      authorization = 'Basic ' + Buffer.from(saved.esp_username + ':' + saved.esp_password).toString('base64');
-      targetUrl = saved.device_url ? validateDeviceBaseUrl(saved.device_url) : defaultDevice;
-      if (targetUrl) {
-        relay = registerRelay({
-          userId: user.id,
-          deviceId: saved.device_id,
-          targetUrl,
-          authorization,
-          userToken: user.token,
-          controlMode: saved.control_mode,
-          targetAngle: saved.target_angle
-        });
-      }
-    }
-  }
-
-  if (!authorization || !targetUrl) {
-    return json(res, 401, { error: 'No paired ESP8266 device found. Click Add Device to connect.' });
+    return json(res, 503, { error: 'Device uses Cloud MQTT or is not connected.' });
   }
 
   let command;
   if (commandRoute) {
     const hasMode = 'mode' in (payload ?? {});
     const hasAngle = 'angle' in (payload ?? {});
-    if (hasMode && !['auto', 'manual'].includes(payload.mode)) {
-      return json(res, 400, { error: 'Invalid tracking mode' });
-    }
-    if (hasAngle && (!Number.isInteger(payload.angle) || payload.angle < 20 || payload.angle > 160)) {
-      return json(res, 400, { error: 'Angle must be an integer between 20 and 160' });
-    }
-    if (!hasMode && !hasAngle) {
-      return json(res, 400, { error: 'Invalid tracker command' });
-    }
-    command = hasMode && !hasAngle ? { mode: payload.mode }
-      : hasAngle && !hasMode ? { angle: payload.angle }
-        : { mode: payload.mode, angle: payload.angle };
+    if (hasMode && !['auto', 'manual'].includes(payload.mode)) return json(res, 400, { error: 'Invalid tracking mode' });
+    if (hasAngle && (!Number.isInteger(payload.angle) || payload.angle < 20 || payload.angle > 160)) return json(res, 400, { error: 'Invalid angle' });
+    if (!hasMode && !hasAngle) return json(res, 400, { error: 'Invalid tracker command' });
+    command = hasMode && !hasAngle ? { mode: payload.mode } : hasAngle && !hasMode ? { angle: payload.angle } : { mode: payload.mode, angle: payload.angle };
   }
 
   try {
-    if (commandRoute && resolvedDeviceId) {
-      const patch = {};
-      if (command.mode) patch.control_mode = command.mode;
-      if (Number.isInteger(command.angle)) patch.target_angle = command.angle;
-      await supabaseRest(
-        `user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(resolvedDeviceId)}`,
-        { method: 'PATCH', body: patch, userToken: user.token }
-      ).catch(() => {});
-    }
-
     const response = await deviceRequest(targetUrl, statusRoute ? '/status' : '/command', authorization, command);
-    if ([401, 403].includes(response.status)) {
-      await response.body?.cancel();
-      sessions.delete(token);
-      return json(res, 401, { error: 'Device credentials rejected' });
-    }
     if (!response.ok) {
       await response.body?.cancel();
-      return json(res, 502, { error: 'ESP8266 rejected the request' });
+      return json(res, response.status === 401 ? 401 : 502, { error: 'ESP8266 rejected request' });
     }
     if (statusRoute) {
       const reading = await getReading(response);
@@ -755,39 +1493,34 @@ async function handle(req, res) {
       return json(res, 200, reading);
     }
     await response.body?.cancel();
-
-    // Immediately pull confirmed status after command so telemetry & 3D model stay in sync
-    if (relay) {
-      try {
-        const statusRes = await deviceRequest(targetUrl, '/status', authorization);
-        if (statusRes.ok) {
-          const reading = await getReading(statusRes);
-          await recordTelemetryAndStatus(relay, reading);
-          return json(res, 200, { acknowledged: true, reading });
-        }
-        await statusRes.body?.cancel();
-      } catch { /* ignore post-command status check failure */ }
-    }
     return json(res, 200, { acknowledged: true });
   } catch {
     return json(res, 502, { error: 'ESP8266 unavailable' });
   }
 }
 
-const listener = (req, res) => handle(req, res).catch(() => {
-  if (!res.headersSent) reply(res, 400, 'Invalid request.');
-  else res.end();
+const listener = (req, res) => handle(req, res).catch(err => {
+  if (!res.headersSent) {
+    const status = err?.statusCode || 400;
+    if (req.url?.startsWith('/api/')) json(res, status, { error: err?.message || 'Invalid request.' });
+    else reply(res, status, err?.message || 'Invalid request.');
+  } else {
+    res.end();
+  }
 });
 
+startMqttBridge();
 
 const server = tls ? createHttpsServer(tls, listener) : createServer(listener);
-
 const listenPort = Number(process.env.PORT) || config.port || 3000;
 const listenHost = '0.0.0.0';
 
 server.listen(listenPort, listenHost, () => {
-  console.log(`Solstice dashboard at ${protocol}//${listenHost}:${server.address().port}`);
+  console.log(`Solstice Cloud V2 listening at ${protocol}//${listenHost}:${server.address().port}`);
   if (!hasServiceRole()) {
-    console.warn('Warning: SUPABASE_SERVICE_ROLE_KEY is not set. Set it in env for full server-side relay.');
+    console.warn('Warning: SUPABASE_SERVICE_ROLE_KEY is not set. Cloud pairing & MQTT telemetry ingestion require it.');
+  }
+  if (!hasMqttConfig()) {
+    console.warn('Warning: MQTT_BROKER_URL is not set. Configure HiveMQ Cloud / EMQX TLS URL to enable remote MQTT.');
   }
 });

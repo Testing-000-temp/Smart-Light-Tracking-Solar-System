@@ -1,9 +1,16 @@
 {
   "name": "smart-light-tracking-solar-system",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
-    "start": "node server.mjs"
+    "start": "node server.mjs",
+    "check": "node --check server.mjs && node --check public/app.js && node --check public/auth.js && node --check public/scene.js"
+  },
+  "dependencies": {
+    "mqtt": "^5.10.3"
   }
 }

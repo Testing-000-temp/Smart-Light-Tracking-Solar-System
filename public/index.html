@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="Solstice is the control dashboard for your ESP8266 and Arduino solar tracker.">
+<meta name="description" content="Solstice Cloud V2 is the remote IoT control dashboard for your ESP8266 solar tracker.">
 <title>Solstice · Solar Tracker</title>
 <link rel="icon" href="mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
@@ -32,6 +32,27 @@
   </div>
 </header>
 <main id="overview">
+<nav id="cloudNav" class="cloud-nav" aria-label="Solstice Cloud V2 views" hidden>
+  <button type="button" class="cloud-tab active" data-view="dashboard">Dashboard</button>
+  <button type="button" class="cloud-tab" data-view="devices">Devices <span id="navDeviceCount" class="tab-count">0</span></button>
+  <button type="button" class="cloud-tab" data-view="details">Device Details</button>
+  <button type="button" class="cloud-tab" data-view="config">Configuration</button>
+  <button type="button" class="cloud-tab" data-view="history">History</button>
+  <button type="button" class="cloud-tab" data-view="alerts">Alerts <span id="navAlertCount" class="tab-count alert-count" hidden>0</span></button>
+  <button type="button" class="cloud-tab" data-view="profile">Profile &amp; Settings</button>
+</nav>
+
+<section id="fleetSummary" class="fleet-summary" aria-label="Fleet status summary" hidden>
+  <div class="card fleet-kpi"><span>Total devices</span><strong id="kpiTotal">0</strong></div>
+  <div class="card fleet-kpi"><span>Online</span><strong id="kpiOnline" class="kpi-online">0</strong></div>
+  <div class="card fleet-kpi"><span>Offline</span><strong id="kpiOffline">0</strong></div>
+  <div class="card fleet-kpi fleet-selector-card">
+    <label for="activeDeviceSelect">Active tracker <small id="activeLastSeen">Last seen: —</small></label>
+    <select id="activeDeviceSelect" aria-label="Select active solar tracker"></select>
+  </div>
+</section>
+
+<div id="view-dashboard" class="v2-view">
 <nav class="section-nav" aria-label="Dashboard sections">
 <a href="#overview" aria-current="location">Overview</a>
 <a href="#solar-angle">Solar angle</a>
@@ -92,10 +113,101 @@
 </section>
 </div>
 <section class="card diagnostics" aria-labelledby="diagTitle">
-<div class="sectionhead"><div><p class="eyebrow">CONTROLLER</p><h2 id="diagTitle">Device diagnostics</h2></div><p>Optional ESP8266 readings</p></div>
+<div class="sectionhead"><div><p class="eyebrow">CONTROLLER</p><h2 id="diagTitle">Device diagnostics</h2></div><p>ESP8266 health &amp; link</p></div>
 <dl><div><dt>Wi-Fi signal</dt><dd id="wifi">—</dd></div><div><dt>Uptime</dt><dd id="uptime">—</dd></div></dl>
 </section>
 <p class="hardware-note"><strong>Not measured by the listed parts:</strong> light intensity in lux, actual panel position, individual cell voltages, and temperature. The INA219 does not directly measure battery charge percentage.</p>
+</div>
+
+<section id="view-devices" class="v2-view v2-panel" hidden>
+  <div class="sectionhead">
+    <div><p class="eyebrow">FLEET MANAGEMENT</p><h2>Registered devices</h2></div>
+    <button type="button" id="devicesAddBtn" class="primary">+ Add Device</button>
+  </div>
+  <div id="devicesGrid" class="devices-grid"></div>
+</section>
+
+<section id="view-details" class="v2-view v2-panel" hidden>
+  <div class="sectionhead">
+    <div><p class="eyebrow">HARDWARE &amp; NETWORK</p><h2>Device details</h2></div>
+    <span id="detailStatusBadge" class="badge">Offline</span>
+  </div>
+  <div class="card detail-card">
+    <form id="renameDeviceForm" class="inline-rename">
+      <label for="detailRenameInput">Device name</label>
+      <div class="inline-rename-row">
+        <input id="detailRenameInput" type="text" maxlength="64" required>
+        <button type="submit">Save name</button>
+      </div>
+    </form>
+    <dl class="detail-grid" id="deviceDetailsGrid"></dl>
+  </div>
+  <div class="card detail-events-card">
+    <div class="sectionhead"><div><p class="eyebrow">LIFECYCLE</p><h3>Recent device events</h3></div></div>
+    <ul id="deviceEventsList" class="event-list"></ul>
+  </div>
+</section>
+
+<section id="view-config" class="v2-view v2-panel" hidden>
+  <div class="sectionhead">
+    <div><p class="eyebrow">FIRMWARE PARAMETERS</p><h2>Device configuration</h2></div>
+    <p id="configSyncNote">Synced to ESP8266 over MQTT TLS</p>
+  </div>
+  <form id="deviceConfigForm" class="card config-card">
+    <div class="config-grid">
+      <div><label for="cfgMinAngle">Minimum servo angle (°)</label><input id="cfgMinAngle" type="number" min="0" max="90" value="20" required></div>
+      <div><label for="cfgMaxAngle">Maximum servo angle (°)</label><input id="cfgMaxAngle" type="number" min="90" max="180" value="160" required></div>
+      <div><label for="cfgStepAngle">Manual step angle (°)</label><input id="cfgStepAngle" type="number" min="1" max="45" value="5" required></div>
+      <div><label for="cfgIntervalMs">Telemetry interval (ms)</label><input id="cfgIntervalMs" type="number" min="1000" max="60000" step="500" value="2000" required></div>
+      <div><label for="cfgLowBatt">Low battery alert (%)</label><input id="cfgLowBatt" type="number" min="0" max="100" value="20" required></div>
+      <div class="checkbox-field"><label for="cfgLdrActiveLow"><input id="cfgLdrActiveLow" type="checkbox" checked> Digital LDR modules are active-LOW</label></div>
+    </div>
+    <p id="configStatusMsg" class="v2-status-msg" role="status"></p>
+    <div class="dialog-actions"><button type="submit" class="primary">Save &amp; Push to Device</button></div>
+  </form>
+</section>
+
+<section id="view-history" class="v2-view v2-panel" hidden>
+  <div class="sectionhead">
+    <div><p class="eyebrow">TELEMETRY LOG</p><h2>Device history</h2></div>
+    <button type="button" id="refreshHistoryBtn">Refresh history</button>
+  </div>
+  <div class="card chart-card">
+    <div id="historyChartWrap" class="history-chart-wrap"></div>
+  </div>
+  <div class="card table-card">
+    <div class="table-scroll">
+      <table class="history-table">
+        <thead><tr><th>Time</th><th>Angle</th><th>Mode</th><th>Solar</th><th>Battery</th><th>Wi-Fi</th></tr></thead>
+        <tbody id="historyTableBody"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section id="view-alerts" class="v2-view v2-panel" hidden>
+  <div class="sectionhead">
+    <div><p class="eyebrow">NOTIFICATIONS</p><h2>Alerts &amp; notifications</h2></div>
+    <button type="button" id="ackAllAlertsBtn">Acknowledge all</button>
+  </div>
+  <div id="alertsList" class="alerts-list"></div>
+</section>
+
+<section id="view-profile" class="v2-view v2-panel" hidden>
+  <div class="sectionhead"><div><p class="eyebrow">ACCOUNT</p><h2>User profile &amp; settings</h2></div></div>
+  <div class="card profile-card">
+    <dl class="detail-grid" id="profileInfoGrid"></dl>
+    <div class="divider"></div>
+    <form id="changePasswordForm" class="config-card-inner">
+      <h3>Change account password</h3>
+      <label for="newAccountPassword">New password</label>
+      <input id="newAccountPassword" type="password" minlength="6" maxlength="128" autocomplete="new-password" required>
+      <p id="passwordChangeMsg" class="v2-status-msg" role="status"></p>
+      <div class="dialog-actions"><button type="submit" class="primary">Update password</button></div>
+    </form>
+  </div>
+</section>
+
 <footer class="project-footer social-footer" id="socialLinks" aria-label="Social links">
 <div class="social-buttons">
 <button type="button" class="social-button" data-social="instagram">Instagram</button>
@@ -104,21 +216,46 @@
 </div>
 </footer>
 </main>
+
 <dialog id="deviceDialog" aria-labelledby="deviceDialogTitle">
-<form id="deviceForm">
-<div class="dialog-head"><h2 id="deviceDialogTitle">Pair ESP8266 Device</h2><button id="closeDeviceDialog" type="button" aria-label="Close device pairing">✕</button></div>
-<p id="deviceDialogMessage" role="status">Enter your ESP8266 Wi-Fi portal credentials to link and auto-connect this tracker to your account.</p>
-<label for="espDeviceId">Device ID</label>
-<input id="espDeviceId" type="text" value="solar-tracker-main" maxlength="64" pattern="[A-Za-z0-9_-]{2,64}" required>
-<label for="espDeviceUrl">ESP8266 URL / IP <small>(optional if set in config.json)</small></label>
-<input id="espDeviceUrl" type="text" maxlength="200" placeholder="http://192.168.1.50">
-<label for="espUsername">ESP Username</label>
-<input id="espUsername" type="text" maxlength="128" autocomplete="username" required>
-<label for="espPassword">ESP Password</label>
-<input id="espPassword" type="password" maxlength="256" autocomplete="current-password" required>
-<p id="deviceError" role="alert"></p>
-<div class="dialog-actions"><button id="cancelDeviceButton" type="button">Cancel</button><button id="deviceSubmit" class="primary" type="submit">Verify &amp; Pair</button></div>
-</form>
+  <div class="dialog-head"><h2 id="deviceDialogTitle">Add ESP8266 Device</h2><button id="closeDeviceDialog" type="button" aria-label="Close device pairing">✕</button></div>
+  <div class="auth-tabs" role="tablist" aria-label="Pairing mode">
+    <button id="cloudPairTab" type="button" class="primary" aria-selected="true">Cloud Pairing (Anywhere)</button>
+    <button id="localPairTab" type="button" aria-selected="false">Local LAN (Legacy)</button>
+  </div>
+
+  <form id="cloudPairForm">
+    <p class="pair-help">Generate a single-use pairing code (valid 10 minutes), then enter it in your ESP8266 setup portal (<code>192.168.4.1</code>) alongside your Router &amp; Mobile Hotspot Wi-Fi.</p>
+    <label for="cloudDeviceName">Device name</label>
+    <input id="cloudDeviceName" type="text" value="Rooftop Solar Tracker" maxlength="64" required>
+    <div class="dialog-actions"><button id="generatePairingBtn" class="primary" type="submit">Generate Pairing Code</button></div>
+    <div id="pairingResultBox" class="pairing-result" hidden>
+      <div class="pairing-code-row">
+        <div><small>ONE-TIME PAIRING CODE</small><strong id="generatedPairingCode">—</strong></div>
+        <button id="copyPairingCodeBtn" type="button">Copy code</button>
+      </div>
+      <div class="pairing-meta">
+        <span>Cloud URL: <code id="pairingCloudUrl">—</code></span>
+        <button id="copyCloudUrlBtn" type="button">Copy URL</button>
+      </div>
+      <p id="pairingCountdown" class="pairing-status" role="status">Waiting for ESP8266 to connect…</p>
+    </div>
+    <p id="cloudPairError" class="auth-error" role="alert"></p>
+  </form>
+
+  <form id="deviceForm" hidden>
+    <p id="deviceDialogMessage" role="status">Legacy same-network HTTP Basic Auth pairing.</p>
+    <label for="espDeviceId">Device ID</label>
+    <input id="espDeviceId" type="text" value="solar-tracker-main" maxlength="64" pattern="[A-Za-z0-9_-]{2,64}" required>
+    <label for="espDeviceUrl">ESP8266 URL / IP</label>
+    <input id="espDeviceUrl" type="text" maxlength="200" placeholder="http://192.168.1.50">
+    <label for="espUsername">ESP Username</label>
+    <input id="espUsername" type="text" maxlength="128" autocomplete="username" required>
+    <label for="espPassword">ESP Password</label>
+    <input id="espPassword" type="password" maxlength="256" autocomplete="current-password" required>
+    <p id="deviceError" role="alert"></p>
+    <div class="dialog-actions"><button id="cancelDeviceButton" type="button">Cancel</button><button id="deviceSubmit" class="primary" type="submit">Verify &amp; Pair</button></div>
+  </form>
 </dialog>
 
 <dialog id="socialDialog" class="social-dialog" aria-labelledby="socialDialogTitle">

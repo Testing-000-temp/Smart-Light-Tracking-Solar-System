@@ -2,7 +2,6 @@
 
 const el = id => document.getElementById(id);
 
-// Supabase browser client (uses public URL + Publishable key only).
 const authConfig = window.SOLSTICE_SUPABASE_CONFIG || {};
 const authConfigured = /^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(authConfig.url || '') &&
   typeof authConfig.publishableKey === 'string' && authConfig.publishableKey.length > 20 &&
@@ -11,10 +10,17 @@ const authConfigured = /^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(authConfig.u
 let supabaseClient = null;
 let authUser = null;
 let authReady = false;
+let devicesList = [];
 let pairedDevice = null;
+let latestTelemetryMap = {};
+let alertsList = [];
+let recentEventsList = [];
+let activeView = 'dashboard';
 let realtimeChannel = null;
 let lastConnectAttemptAt = 0;
 let initializingForUserId = null;
+let pairingPollTimer = null;
+let pairingExpireTimer = null;
 
 if (authConfigured && window.supabase?.createClient) {
   supabaseClient = window.supabase.createClient(authConfig.url, authConfig.publishableKey, {
@@ -22,20 +28,89 @@ if (authConfigured && window.supabase?.createClient) {
   });
 }
 
-function setDeviceModalError(message = '') {
-  const node = el('deviceError');
-  if (node) node.textContent = message;
+async function getAccessToken() {
+  if (!supabaseClient) return null;
+  const { data } = await supabaseClient.auth.getSession();
+  return data?.session?.access_token || null;
 }
+
+async function apiFetch(path, options = {}) {
+  const token = await getAccessToken();
+  if (!token) throw new Error('Supabase sign-in required');
+  const headers = { ...(options.headers || {}), Authorization: 'Bearer ' + token };
+  if (options.body && typeof options.body !== 'string') {
+    headers['Content-Type'] = 'application/json';
+  }
+  const resp = await fetch(path, {
+    ...options,
+    headers,
+    body: options.body && typeof options.body !== 'string' ? JSON.stringify(options.body) : options.body,
+    cache: 'no-store'
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  return data;
+}
+
+function formatDateTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
+}
+
+function setDeviceModalError(message = '') {
+  if (el('deviceError')) el('deviceError').textContent = message;
+}
+
+function stopPairingTimers() {
+  if (pairingPollTimer) clearInterval(pairingPollTimer);
+  if (pairingExpireTimer) clearInterval(pairingExpireTimer);
+  pairingPollTimer = null;
+  pairingExpireTimer = null;
+}
+
+function switchCloudView(viewName) {
+  activeView = viewName;
+  document.querySelectorAll('.cloud-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.view === viewName);
+  });
+  document.querySelectorAll('.v2-view').forEach(sec => {
+    sec.hidden = sec.id !== 'view-' + viewName;
+  });
+  if (viewName === 'details') loadActiveDeviceDetails();
+  if (viewName === 'config') loadActiveDeviceConfig();
+  if (viewName === 'history') loadActiveDeviceHistory();
+  if (viewName === 'alerts') renderAlertsView();
+  if (viewName === 'profile') renderProfileView();
+  if (viewName === 'devices') renderDevicesGrid();
+}
+
+document.querySelectorAll('.cloud-tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    if (!authUser) return;
+    switchCloudView(btn.dataset.view);
+  });
+});
 
 function updateCornerControls() {
   const guestNav = el('guestNav');
   const userNav = el('userNav');
+  const cloudNav = el('cloudNav');
+  const fleetSummary = el('fleetSummary');
   const userChip = el('userEmailChip');
   const espPill = el('espStatusPill');
 
   if (guestNav) guestNav.hidden = Boolean(authUser);
   if (userNav) userNav.hidden = !authUser;
+  if (cloudNav) cloudNav.hidden = !authUser;
+  if (fleetSummary) fleetSummary.hidden = !authUser;
   if (userChip) userChip.textContent = authUser?.email || '';
+
+  if (!authUser) {
+    document.querySelectorAll('.v2-view').forEach(sec => {
+      sec.hidden = sec.id !== 'view-dashboard';
+    });
+  }
 
   if (espPill) {
     espPill.classList.toggle('connected', Boolean(authUser && pairedDevice && online));
@@ -44,70 +119,153 @@ function updateCornerControls() {
     } else if (!pairedDevice) {
       espPill.textContent = 'ESP: Not paired';
     } else if (online) {
-      espPill.textContent = 'ESP: Connected (' + pairedDevice.device_id + ')';
+      espPill.textContent = 'ESP: Connected (' + (pairedDevice.device_name || pairedDevice.device_id) + ')';
     } else if (bridge) {
-      espPill.textContent = 'ESP: Connecting…';
+      espPill.textContent = 'ESP: Offline (' + (pairedDevice.device_name || pairedDevice.device_id) + ')';
     } else {
-      espPill.textContent = 'ESP: Offline (' + pairedDevice.device_id + ')';
+      espPill.textContent = 'ESP: Offline';
     }
   }
 }
 
-function renderAccount() {
-  updateCornerControls();
+function renderFleetSummary() {
+  const total = devicesList.length;
+  const onlineCount = devicesList.filter(d => d.is_connected).length;
+  const offlineCount = Math.max(0, total - onlineCount);
+  if (el('kpiTotal')) el('kpiTotal').textContent = String(total);
+  if (el('kpiOnline')) el('kpiOnline').textContent = String(onlineCount);
+  if (el('kpiOffline')) el('kpiOffline').textContent = String(offlineCount);
+  if (el('navDeviceCount')) el('navDeviceCount').textContent = String(total);
+
+  const unackCount = alertsList.filter(a => !a.acknowledged).length;
+  if (el('navAlertCount')) {
+    el('navAlertCount').textContent = String(unackCount);
+    el('navAlertCount').hidden = unackCount === 0;
+  }
+
+  const select = el('activeDeviceSelect');
+  if (select) {
+    select.replaceChildren();
+    if (!devicesList.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No paired devices (Demo mode)';
+      select.append(opt);
+    } else {
+      for (const dev of devicesList) {
+        const opt = document.createElement('option');
+        opt.value = dev.device_id;
+        opt.textContent = `${dev.device_name || dev.device_id} (${dev.is_connected ? 'Online' : 'Offline'})`;
+        if (pairedDevice && pairedDevice.device_id === dev.device_id) opt.selected = true;
+        select.append(opt);
+      }
+    }
+  }
+  if (el('activeLastSeen')) {
+    el('activeLastSeen').textContent = pairedDevice?.last_seen_at
+      ? 'Last seen: ' + formatDateTime(pairedDevice.last_seen_at)
+      : 'Last seen: —';
+  }
 }
 
-el('addDeviceButton')?.addEventListener('click', () => {
+function openAddDeviceModal() {
   if (!authUser) {
     location.href = '/auth?mode=signin';
     return;
   }
+  stopPairingTimers();
+  setPairingTab('cloud');
+  if (el('pairingResultBox')) el('pairingResultBox').hidden = true;
+  if (el('cloudPairError')) el('cloudPairError').textContent = '';
   setDeviceModalError('');
-  if (el('espDeviceId')) {
-    el('espDeviceId').value = pairedDevice?.device_id || authConfig.deviceId || 'solar-tracker-main';
-  }
-  if (el('espDeviceUrl')) {
-    el('espDeviceUrl').value = pairedDevice?.device_url || '';
-  }
+  if (el('espDeviceId')) el('espDeviceId').value = pairedDevice?.device_id || authConfig.deviceId || 'solar-tracker-main';
+  if (el('espDeviceUrl')) el('espDeviceUrl').value = pairedDevice?.device_url || '';
   if (el('espPassword')) el('espPassword').value = '';
   if (!el('deviceDialog').open) el('deviceDialog').showModal();
-});
-
-el('closeDeviceDialog')?.addEventListener('click', () => el('deviceDialog').close());
-el('cancelDeviceButton')?.addEventListener('click', () => el('deviceDialog').close());
-
-async function ensureUserProfile(user) {
-  if (!supabaseClient || !user?.id) return;
-  try {
-    await supabaseClient.from('user_profiles').upsert(
-      { id: user.id, email: user.email || '' },
-      { onConflict: 'id' }
-    );
-  } catch { /* Handled by auth trigger or schema setup */ }
 }
 
-el('headerSignOut')?.addEventListener('click', async () => {
-  if (!supabaseClient) return;
-  try {
-    const authSession = (await supabaseClient.auth.getSession()).data.session;
-    if (authSession?.access_token) {
-      // Detach browser dashboard relay without stopping physical ESP/Arduino tracking.
-      await fetch('/api/device/disconnect-view', {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + authSession.access_token }
-      }).catch(() => {});
-    }
-  } catch { /* ignore */ }
+function setPairingTab(tab) {
+  const isCloud = tab === 'cloud';
+  el('cloudPairTab')?.classList.toggle('primary', isCloud);
+  el('localPairTab')?.classList.toggle('primary', !isCloud);
+  el('cloudPairTab')?.setAttribute('aria-selected', String(isCloud));
+  el('localPairTab')?.setAttribute('aria-selected', String(!isCloud));
+  if (el('cloudPairForm')) el('cloudPairForm').hidden = !isCloud;
+  if (el('deviceForm')) el('deviceForm').hidden = isCloud;
+}
 
-  const { error } = await supabaseClient.auth.signOut();
-  if (error) {
-    el('feedback').textContent = error.message;
-    return;
+el('cloudPairTab')?.addEventListener('click', () => setPairingTab('cloud'));
+el('localPairTab')?.addEventListener('click', () => setPairingTab('local'));
+el('addDeviceButton')?.addEventListener('click', openAddDeviceModal);
+el('devicesAddBtn')?.addEventListener('click', openAddDeviceModal);
+el('closeDeviceDialog')?.addEventListener('click', () => { stopPairingTimers(); el('deviceDialog').close(); });
+el('cancelDeviceButton')?.addEventListener('click', () => { stopPairingTimers(); el('deviceDialog').close(); });
+
+el('copyPairingCodeBtn')?.addEventListener('click', () => {
+  const txt = el('generatedPairingCode')?.textContent || '';
+  if (txt && navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
+});
+el('copyCloudUrlBtn')?.addEventListener('click', () => {
+  const txt = el('pairingCloudUrl')?.textContent || '';
+  if (txt && navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
+});
+
+el('cloudPairForm')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!authUser) return;
+  stopPairingTimers();
+  el('cloudPairError').textContent = '';
+  el('generatePairingBtn').disabled = true;
+  el('generatePairingBtn').textContent = 'Generating…';
+
+  try {
+    const deviceName = el('cloudDeviceName').value.trim() || 'Solar Tracker';
+    const data = await apiFetch('/api/v2/pairing/create', {
+      method: 'POST',
+      body: { deviceName }
+    });
+
+    el('generatedPairingCode').textContent = data.pairingCode;
+    el('pairingCloudUrl').textContent = data.cloudUrl || location.origin;
+    el('pairingResultBox').hidden = false;
+
+    const expiresMs = new Date(data.expiresAt).getTime();
+    const updateCountdown = () => {
+      const remaining = Math.max(0, Math.floor((expiresMs - Date.now()) / 1000));
+      const mins = Math.floor(remaining / 60);
+      const secs = String(remaining % 60).padStart(2, '0');
+      if (remaining === 0) {
+        el('pairingCountdown').textContent = 'Pairing code expired. Generate a new code.';
+        stopPairingTimers();
+      } else {
+        el('pairingCountdown').textContent = `Waiting for ESP8266 to connect… (expires in ${mins}:${secs})`;
+      }
+    };
+    updateCountdown();
+    pairingExpireTimer = setInterval(updateCountdown, 1000);
+
+    pairingPollTimer = setInterval(async () => {
+      try {
+        const statusData = await apiFetch(`/api/v2/pairing/${encodeURIComponent(data.pairingCode)}/status`);
+        if (statusData.status === 'claimed' && statusData.claimedDeviceId) {
+          stopPairingTimers();
+          el('pairingCountdown').textContent = `Device ${statusData.claimedDeviceId} paired and connected!`;
+          await refreshDashboardState(statusData.claimedDeviceId);
+          setTimeout(() => {
+            if (el('deviceDialog').open) el('deviceDialog').close();
+          }, 1200);
+        } else if (statusData.status === 'expired') {
+          stopPairingTimers();
+          el('pairingCountdown').textContent = 'Pairing code expired. Generate a new code.';
+        }
+      } catch { /* ignore transient poll failure */ }
+    }, 2000);
+  } catch (err) {
+    el('cloudPairError').textContent = err.message || 'Could not generate pairing code.';
+  } finally {
+    el('generatePairingBtn').disabled = false;
+    el('generatePairingBtn').textContent = 'Generate Pairing Code';
   }
-  teardownLiveConnection();
-  authUser = null;
-  renderAccount();
-  render();
 });
 
 el('deviceForm')?.addEventListener('submit', async event => {
@@ -126,41 +284,41 @@ el('deviceForm')?.addEventListener('submit', async event => {
   el('deviceSubmit').textContent = 'Verifying…';
 
   try {
-    const authSession = (await supabaseClient.auth.getSession()).data.session;
-    if (!authSession?.access_token) throw new Error('Session expired. Please sign in again.');
-
-    const response = await fetch('/api/device/pair', {
+    const result = await apiFetch('/api/device/pair', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + authSession.access_token
-      },
-      body: JSON.stringify({ deviceId, deviceUrl, espUsername, espPassword }),
-      cache: 'no-store'
+      body: { deviceId, deviceUrl, espUsername, espPassword }
     });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(result.error || 'Could not pair ESP8266 device.');
-    }
-
-    pairedDevice = result.device;
-    bridge = { deviceId: pairedDevice.device_id };
-    online = Boolean(result.connected);
     if (result.reading) {
       reading = { ...reading, ...result.reading };
       setTarget(reading.angle);
     }
     el('feedback').textContent = 'ESP8266 paired and connected.';
     el('deviceDialog').close();
-    subscribeToDeviceRealtime(pairedDevice.device_id);
-    updateCornerControls();
-    render();
+    await refreshDashboardState(result.device?.device_id || deviceId);
   } catch (error) {
     setDeviceModalError(error.message || 'Failed to pair device.');
   } finally {
     el('deviceSubmit').disabled = false;
     el('deviceSubmit').textContent = 'Verify & Pair';
   }
+});
+
+el('headerSignOut')?.addEventListener('click', async () => {
+  if (!supabaseClient) return;
+  try {
+    await apiFetch('/api/device/disconnect-view', { method: 'POST' }).catch(() => {});
+  } catch { /* ignore */ }
+  await supabaseClient.auth.signOut().catch(() => {});
+  teardownLiveConnection();
+  authUser = null;
+  updateCornerControls();
+  render();
+});
+
+el('activeDeviceSelect')?.addEventListener('change', async event => {
+  const chosenId = event.target.value;
+  if (!chosenId) return;
+  await selectActiveDevice(chosenId);
 });
 
 const sample = {
@@ -216,7 +374,8 @@ function renderLights(visible) {
 }
 
 function renderDiagnostics(visible) {
-  const signal = reading.wifiRssiDbm, uptime = reading.uptimeSeconds;
+  const signal = reading.wifiRssiDbm ?? pairedDevice?.wifi_rssi_dbm;
+  const uptime = reading.uptimeSeconds;
   el('wifi').textContent = visible && within(signal, -127, 0) ? Math.round(signal) + ' dBm' : '—';
   const parts = n => n >= 3600 ? Math.floor(n / 3600) + ' h ' + Math.floor(n % 3600 / 60) + ' min' : n >= 60 ? Math.floor(n / 60) + ' min ' + Math.floor(n % 60) + ' s' : Math.floor(n) + ' s';
   el('uptime').textContent = visible && within(uptime, 0, Number.MAX_SAFE_INTEGER) ? parts(uptime) : '—';
@@ -265,7 +424,7 @@ function render() {
   el('batteryFlow').textContent = !visible || !Number.isFinite(flow) ? '—' : Math.abs(flow) < 0.005 ? 'Idle' : flow > 0 ? 'Charging' : 'Discharging';
   renderDiagnostics(visible);
 
-  el('electricalHelp').textContent = !bridge ? 'Simulated readings' : !online ? 'Device offline' : found ? 'Reported by the device' : 'The bridge is not sending electrical readings yet.';
+  el('electricalHelp').textContent = !bridge ? 'Simulated readings' : !online ? 'Device offline' : found ? 'Reported by the device' : 'Waiting for electrical readings.';
   el('status').textContent = bridge ? (online ? 'Device online' : 'Device offline') : 'Demo mode';
   el('status').classList.toggle('live', Boolean(bridge && online));
   el('modeHelp').textContent = manual
@@ -273,10 +432,8 @@ function render() {
     : bridge
       ? 'The device adjusts the angle using its light sensors.'
       : 'The demo follows a simulated light source.';
-  if (el('source')) {
-    el('source').textContent = bridge ? 'Telemetry from ESP8266' : 'Simulated readings · Device disconnected';
-  }
   updateCornerControls();
+  renderFleetSummary();
 }
 
 function renderBattery(visible) {
@@ -324,15 +481,20 @@ function telemetryRowToReading(row) {
 
 function applyLiveTelemetryRow(row) {
   if (!row || !Number.isFinite(Number(row.servo_angle))) return;
-  const nextReading = telemetryRowToReading(row);
-  const ageMs = row.recorded_at ? (Date.now() - new Date(row.recorded_at).getTime()) : 0;
-  const fresh = Number.isFinite(ageMs) && ageMs < 8000;
+  latestTelemetryMap[row.device_id] = row;
+  if (!pairedDevice || row.device_id !== pairedDevice.device_id) return;
 
+  const nextReading = telemetryRowToReading(row);
   if (reading.mode !== nextReading.mode || nextReading.mode === 'auto') {
     setTarget(nextReading.angle);
   }
   reading = { ...reading, ...nextReading };
-  if (fresh) online = true;
+  online = Boolean(pairedDevice.is_connected);
+  if (row.recorded_at && Date.now() - new Date(row.recorded_at).getTime() < 15_000) {
+    online = true;
+    pairedDevice.is_connected = true;
+    pairedDevice.last_seen_at = row.recorded_at;
+  }
   render();
 }
 
@@ -343,90 +505,87 @@ function unsubscribeRealtime() {
   realtimeChannel = null;
 }
 
-function subscribeToDeviceRealtime(deviceId) {
+function subscribeUserRealtime() {
   unsubscribeRealtime();
-  if (!supabaseClient || !authUser || !deviceId) return;
+  if (!supabaseClient || !authUser) return;
 
   realtimeChannel = supabaseClient
-    .channel('esp-live-' + deviceId)
-    .on(
-      'postgres_changes',
-      {
-        event: 'INSERT',
-        schema: 'public',
-        table: 'esp_telemetry',
-        filter: 'device_id=eq.' + deviceId
-      },
-      payload => {
-        if (payload?.new && payload.new.user_id === authUser?.id) {
-          applyLiveTelemetryRow(payload.new);
-        }
-      }
-    )
-    .on(
-      'postgres_changes',
-      {
-        event: 'UPDATE',
-        schema: 'public',
-        table: 'user_esp_devices',
-        filter: 'device_id=eq.' + deviceId
-      },
-      payload => {
-        if (payload?.new && payload.new.user_id === authUser?.id) {
+    .channel('solstice-cloud-' + authUser.id)
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'esp_telemetry' }, payload => {
+      if (payload?.new?.user_id === authUser?.id) applyLiveTelemetryRow(payload.new);
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'user_esp_devices' }, payload => {
+      if (payload?.new?.user_id === authUser?.id) {
+        const idx = devicesList.findIndex(d => d.device_id === payload.new.device_id);
+        if (idx >= 0) devicesList[idx] = { ...devicesList[idx], ...payload.new };
+        else devicesList.unshift(payload.new);
+        if (pairedDevice && pairedDevice.device_id === payload.new.device_id) {
           pairedDevice = { ...pairedDevice, ...payload.new };
-          online = Boolean(payload.new.is_connected);
-          if (payload.new.control_mode && payload.new.control_mode !== reading.mode) {
-            reading.mode = payload.new.control_mode;
-          }
-          render();
+          online = Boolean(pairedDevice.is_connected);
         }
+        render();
+        if (activeView === 'devices') renderDevicesGrid();
       }
-    )
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'device_alerts' }, () => {
+      apiFetch('/api/v2/alerts').then(r => {
+        alertsList = r.alerts || [];
+        renderFleetSummary();
+        if (activeView === 'alerts') renderAlertsView();
+      }).catch(() => {});
+    })
     .subscribe();
 }
 
 function teardownLiveConnection() {
+  stopPairingTimers();
   unsubscribeRealtime();
   initializingForUserId = null;
+  devicesList = [];
   pairedDevice = null;
+  latestTelemetryMap = {};
+  alertsList = [];
+  recentEventsList = [];
   bridge = null;
   online = false;
   reading = { ...sample };
   setTarget(reading.angle);
 }
 
-async function fetchLatestSupabaseTelemetry() {
-  if (!supabaseClient || !authUser || !pairedDevice) return null;
-  const { data, error } = await supabaseClient
-    .from('esp_telemetry')
-    .select('*')
-    .eq('user_id', authUser.id)
-    .eq('device_id', pairedDevice.device_id)
-    .order('recorded_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
+async function selectActiveDevice(deviceId) {
+  const found = devicesList.find(d => d.device_id === deviceId) || null;
+  if (!found) return;
+  pairedDevice = found;
+  bridge = { deviceId: found.device_id };
+  online = Boolean(found.is_connected);
+  reading = { ...sample, mode: found.control_mode || 'auto', angle: found.target_angle || 45 };
+  try { localStorage.setItem('solstice-active-device', found.device_id); } catch {}
 
-  if (error) throw error;
-  return data;
+  const cachedTel = latestTelemetryMap[found.device_id];
+  if (cachedTel) {
+    reading = { ...reading, ...telemetryRowToReading(cachedTel) };
+  }
+  setTarget(reading.angle);
+  render();
+
+  if (!found.chip_id && found.device_url) {
+    await connectSavedDevice();
+  }
+  if (activeView === 'details') loadActiveDeviceDetails();
+  if (activeView === 'config') loadActiveDeviceConfig();
+  if (activeView === 'history') loadActiveDeviceHistory();
 }
 
-async function initializeAuthenticatedTracker() {
-  if (!supabaseClient || !authUser) return;
-  if (initializingForUserId === authUser.id && bridge) return;
-  initializingForUserId = authUser.id;
-  await ensureUserProfile(authUser);
-
+async function refreshDashboardState(preferredDeviceId) {
+  if (!authUser) return;
   try {
-    // Auto-fetch saved ESP pairing for this logged-in user (excluding esp_password).
-    const { data: savedDevice, error } = await supabaseClient
-      .from('user_esp_devices')
-      .select('id, device_id, device_url, control_mode, target_angle, is_connected, last_seen_at')
-      .eq('user_id', authUser.id)
-      .order('updated_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    const dash = await apiFetch('/api/v2/dashboard');
+    devicesList = dash.devices || [];
+    latestTelemetryMap = dash.latestTelemetryByDevice || {};
+    alertsList = dash.alerts || [];
+    recentEventsList = dash.recentEvents || [];
 
-    if (error || !savedDevice) {
+    if (!devicesList.length) {
       pairedDevice = null;
       bridge = null;
       online = false;
@@ -434,98 +593,419 @@ async function initializeAuthenticatedTracker() {
       return;
     }
 
-    pairedDevice = savedDevice;
-    bridge = { deviceId: savedDevice.device_id };
-    online = false;
-    reading.mode = savedDevice.control_mode || 'auto';
-    if (Number.isFinite(savedDevice.target_angle)) {
-      setTarget(savedDevice.target_angle);
+    let savedChoice = preferredDeviceId;
+    if (!savedChoice) {
+      try { savedChoice = localStorage.getItem('solstice-active-device'); } catch {}
     }
-    subscribeToDeviceRealtime(savedDevice.device_id);
-    render();
-
-    // Load last persisted snapshot right away
-    try {
-      const latest = await fetchLatestSupabaseTelemetry();
-      if (latest) applyLiveTelemetryRow(latest);
-    } catch { /* ignore if no telemetry yet */ }
-
-    // Automatically connect server relay to the user's saved ESP8266 without manual re-pairing
-    await connectSavedDevice();
+    const targetDev = devicesList.find(d => d.device_id === savedChoice) || devicesList[0];
+    await selectActiveDevice(targetDev.device_id);
   } catch (err) {
-    console.warn('Could not load paired device:', err);
+    console.warn('Dashboard refresh error:', err);
   }
+}
+
+async function initializeAuthenticatedTracker() {
+  if (!supabaseClient || !authUser) return;
+  if (initializingForUserId === authUser.id && devicesList.length) return;
+  initializingForUserId = authUser.id;
+  subscribeUserRealtime();
+  await refreshDashboardState();
 }
 
 async function connectSavedDevice() {
   if (!supabaseClient || !authUser || !pairedDevice) return;
   lastConnectAttemptAt = Date.now();
   try {
-    const authSession = (await supabaseClient.auth.getSession()).data.session;
-    if (!authSession?.access_token) return;
-
-    const response = await fetch('/api/device/connect', {
+    const result = await apiFetch('/api/device/connect', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + authSession.access_token
-      },
-      body: JSON.stringify({ deviceId: pairedDevice.device_id }),
-      cache: 'no-store'
+      body: { deviceId: pairedDevice.device_id }
     });
-    if (!response.ok) throw new Error('Connect failed: HTTP ' + response.status);
-    const result = await response.json();
     if (!result.paired) return;
-
     if (result.device) pairedDevice = { ...pairedDevice, ...result.device };
     online = Boolean(result.connected);
     if (result.reading) {
       reading = { ...reading, ...result.reading };
       setTarget(reading.angle);
     }
-    if (!online && result.error) {
-      el('feedback').textContent = result.error;
-    } else if (online) {
-      el('feedback').textContent = '';
-    }
     render();
+  } catch { /* ignore */ }
+}
+
+// ============================================================================
+// V2 VIEWS RENDERING (Devices, Details, Config, History, Alerts, Profile)
+// ============================================================================
+function renderDevicesGrid() {
+  const grid = el('devicesGrid');
+  if (!grid) return;
+  grid.replaceChildren();
+  if (!devicesList.length) {
+    const empty = document.createElement('div');
+    empty.className = 'card empty-state';
+    empty.textContent = 'No ESP8266 devices registered yet. Click "+ Add Device" to pair your solar tracker.';
+    grid.append(empty);
+    return;
+  }
+
+  for (const dev of devicesList) {
+    const card = document.createElement('article');
+    card.className = 'card device-card';
+
+    const head = document.createElement('div');
+    head.className = 'device-card-head';
+    const titleWrap = document.createElement('div');
+    const h3 = document.createElement('h3');
+    h3.textContent = dev.device_name || dev.device_id;
+    const idSmall = document.createElement('small');
+    idSmall.textContent = dev.device_id;
+    titleWrap.append(h3, idSmall);
+
+    const badge = document.createElement('span');
+    badge.className = 'badge' + (dev.is_connected ? ' live' : '');
+    badge.textContent = dev.is_connected ? 'Online' : 'Offline';
+    head.append(titleWrap, badge);
+
+    const meta = document.createElement('div');
+    meta.className = 'device-card-meta';
+    const tel = latestTelemetryMap[dev.device_id];
+    const items = [
+      ['Mode', (dev.control_mode || 'auto').toUpperCase()],
+      ['Servo Angle', (tel?.servo_angle ?? dev.target_angle ?? '—') + '°'],
+      ['Wi-Fi', dev.wifi_ssid ? `${dev.wifi_ssid} (${dev.wifi_rssi_dbm ?? '—'} dBm)` : (dev.wifi_rssi_dbm ? `${dev.wifi_rssi_dbm} dBm` : '—')],
+      ['Last Seen', formatDateTime(dev.last_seen_at)]
+    ];
+    for (const [label, val] of items) {
+      const box = document.createElement('div');
+      const sp = document.createElement('span');
+      sp.textContent = label;
+      const st = document.createElement('strong');
+      st.textContent = val;
+      box.append(sp, st);
+      meta.append(box);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'device-card-actions';
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'primary';
+    openBtn.textContent = 'Control';
+    openBtn.onclick = async () => {
+      await selectActiveDevice(dev.device_id);
+      switchCloudView('dashboard');
+    };
+    const detailsBtn = document.createElement('button');
+    detailsBtn.type = 'button';
+    detailsBtn.textContent = 'Details';
+    detailsBtn.onclick = async () => {
+      await selectActiveDevice(dev.device_id);
+      switchCloudView('details');
+    };
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.textContent = 'Remove';
+    delBtn.onclick = async () => {
+      if (!confirm(`Remove device "${dev.device_name || dev.device_id}" and its telemetry history?`)) return;
+      await apiFetch(`/api/v2/devices/${encodeURIComponent(dev.device_id)}`, { method: 'DELETE' });
+      await refreshDashboardState();
+      renderDevicesGrid();
+    };
+    actions.append(openBtn, detailsBtn, delBtn);
+
+    card.append(head, meta, actions);
+    grid.append(card);
+  }
+}
+
+async function loadActiveDeviceDetails() {
+  const grid = el('deviceDetailsGrid');
+  const eventsUl = el('deviceEventsList');
+  if (!grid || !eventsUl) return;
+  grid.replaceChildren();
+  eventsUl.replaceChildren();
+  if (!pairedDevice) {
+    if (el('detailStatusBadge')) el('detailStatusBadge').textContent = 'No device';
+    return;
+  }
+
+  try {
+    const data = await apiFetch(`/api/v2/devices/${encodeURIComponent(pairedDevice.device_id)}`);
+    const dev = data.device || pairedDevice;
+    const tel = data.latestTelemetry;
+    if (el('detailRenameInput')) el('detailRenameInput').value = dev.device_name || dev.device_id;
+    if (el('detailStatusBadge')) {
+      el('detailStatusBadge').textContent = dev.is_connected ? 'Online' : 'Offline';
+      el('detailStatusBadge').classList.toggle('live', Boolean(dev.is_connected));
+    }
+
+    const rows = [
+      ['Device ID', dev.device_id],
+      ['Device Name', dev.device_name || 'Solar Tracker'],
+      ['Connection Status', dev.is_connected ? 'Online (Cloud)' : 'Offline'],
+      ['Wi-Fi SSID', dev.wifi_ssid || '—'],
+      ['Wi-Fi Signal', Number.isFinite(dev.wifi_rssi_dbm) ? `${dev.wifi_rssi_dbm} dBm` : '—'],
+      ['IP Address', dev.ip_address || dev.device_url || '—'],
+      ['Firmware Version', dev.firmware_version || '—'],
+      ['Last Online Time', formatDateTime(dev.last_online_at || dev.last_seen_at)],
+      ['Live Servo Angle', tel ? `${tel.servo_angle}°` : '—'],
+      ['Solar Power / Voltage', tel && tel.solar_voltage !== null ? `${Number(tel.solar_power ?? 0).toFixed(2)} W · ${Number(tel.solar_voltage).toFixed(2)} V` : '—'],
+      ['Battery Voltage / %', tel && tel.battery_voltage !== null ? `${Number(tel.battery_voltage).toFixed(2)} V (${tel.battery_percent ?? '—'}%)` : '—']
+    ];
+    for (const [dtText, ddText] of rows) {
+      const box = document.createElement('div');
+      const dt = document.createElement('dt');
+      dt.textContent = dtText;
+      const dd = document.createElement('dd');
+      dd.textContent = ddText;
+      box.append(dt, dd);
+      grid.append(box);
+    }
+
+    const events = data.recentEvents || [];
+    if (!events.length) {
+      const li = document.createElement('li');
+      li.className = 'event-item';
+      li.textContent = 'No lifecycle events recorded yet.';
+      eventsUl.append(li);
+    } else {
+      for (const evt of events) {
+        const li = document.createElement('li');
+        li.className = 'event-item';
+        const left = document.createElement('div');
+        const sev = document.createElement('span');
+        sev.className = 'severity-pill ' + (evt.severity || 'info');
+        sev.textContent = evt.severity || 'info';
+        const msg = document.createElement('span');
+        msg.textContent = evt.message;
+        const ts = document.createElement('small');
+        ts.textContent = `${evt.event_type} · ${formatDateTime(evt.created_at)}`;
+        left.append(sev, msg, ts);
+        li.append(left);
+        eventsUl.append(li);
+      }
+    }
   } catch (err) {
-    console.warn('Auto-connect ESP failed:', err);
+    console.warn('Details load error:', err);
   }
 }
 
-async function request(connection, path, command) {
-  const headers = {};
-  const authSession = supabaseClient ? (await supabaseClient.auth.getSession()).data.session : null;
-  if (authSession?.access_token) headers.Authorization = 'Bearer ' + authSession.access_token;
-  if (command) headers['Content-Type'] = 'application/json';
-  const payload = command && pairedDevice ? { ...command, deviceId: pairedDevice.device_id } : command;
-  const response = await fetch('/api' + path, {
-    method: payload ? 'POST' : 'GET',
-    headers,
-    body: payload ? JSON.stringify(payload) : undefined,
-    cache: 'no-store',
-    redirect: 'error',
-    signal: AbortSignal.timeout(6000)
+el('renameDeviceForm')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!pairedDevice) return;
+  const deviceName = el('detailRenameInput').value.trim();
+  if (!deviceName) return;
+  await apiFetch(`/api/v2/devices/${encodeURIComponent(pairedDevice.device_id)}`, {
+    method: 'PATCH',
+    body: { device_name: deviceName }
   });
-  if (response.status === 401) {
-    if (bridge === connection) {
-      online = false;
-      el('feedback').textContent = 'Device credentials or session expired. Click Add Device to re-verify.';
-      render();
+  await refreshDashboardState(pairedDevice.device_id);
+  loadActiveDeviceDetails();
+});
+
+async function loadActiveDeviceConfig() {
+  if (!pairedDevice) return;
+  el('configStatusMsg').textContent = '';
+  try {
+    const data = await apiFetch(`/api/v2/devices/${encodeURIComponent(pairedDevice.device_id)}`);
+    const cfg = data.config;
+    if (cfg) {
+      el('cfgMinAngle').value = cfg.min_angle ?? 20;
+      el('cfgMaxAngle').value = cfg.max_angle ?? 160;
+      el('cfgStepAngle').value = cfg.step_angle ?? 5;
+      el('cfgIntervalMs').value = cfg.telemetry_interval_ms ?? 2000;
+      el('cfgLowBatt').value = cfg.low_battery_threshold ?? 20;
+      el('cfgLdrActiveLow').checked = cfg.ldr_active_low !== false;
     }
-    throw new Error('Unauthorized');
-  }
-  if (!response.ok) throw new Error('Device request returned HTTP ' + response.status);
-  const data = await response.json();
-  if (!command) {
-    if (!data || !within(data.angle, 0, 180) || !['auto', 'manual'].includes(data.mode)) {
-      throw new Error('Unexpected telemetry format');
-    }
-  }
-  return data;
+  } catch { /* ignore */ }
 }
 
+el('deviceConfigForm')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!pairedDevice) {
+    el('configStatusMsg').textContent = 'Pair and select a device first.';
+    return;
+  }
+  el('configStatusMsg').textContent = 'Saving configuration…';
+  try {
+    const res = await apiFetch(`/api/v2/devices/${encodeURIComponent(pairedDevice.device_id)}/config`, {
+      method: 'PUT',
+      body: {
+        min_angle: Number(el('cfgMinAngle').value),
+        max_angle: Number(el('cfgMaxAngle').value),
+        step_angle: Number(el('cfgStepAngle').value),
+        telemetry_interval_ms: Number(el('cfgIntervalMs').value),
+        low_battery_threshold: Number(el('cfgLowBatt').value),
+        ldr_active_low: el('cfgLdrActiveLow').checked
+      }
+    });
+    el('configStatusMsg').textContent = res.pushedViaMqtt
+      ? 'Configuration saved and pushed to ESP8266 via MQTT TLS.'
+      : 'Configuration saved in cloud (will sync when device connects via MQTT).';
+  } catch (err) {
+    el('configStatusMsg').textContent = err.message || 'Failed to save configuration.';
+  }
+});
+
+async function loadActiveDeviceHistory() {
+  const wrap = el('historyChartWrap');
+  const tbody = el('historyTableBody');
+  if (!wrap || !tbody) return;
+  wrap.replaceChildren();
+  tbody.replaceChildren();
+
+  if (!pairedDevice) {
+    wrap.textContent = 'Select a paired device to view telemetry history.';
+    return;
+  }
+
+  try {
+    const { history } = await apiFetch(`/api/v2/devices/${encodeURIComponent(pairedDevice.device_id)}/history?limit=60`);
+    if (!history.length) {
+      wrap.textContent = 'No telemetry history recorded yet.';
+      return;
+    }
+
+    const ordered = [...history].reverse();
+    const w = 640, h = 160, pad = 18;
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    svg.setAttribute('class', 'history-svg');
+
+    const points = ordered.map((row, idx) => {
+      const x = pad + (idx / Math.max(1, ordered.length - 1)) * (w - pad * 2);
+      const y = h - pad - (Math.min(180, Math.max(0, Number(row.servo_angle))) / 180) * (h - pad * 2);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(' ');
+
+    const poly = document.createElementNS(svgNS, 'polyline');
+    poly.setAttribute('fill', 'none');
+    poly.setAttribute('stroke', 'currentColor');
+    poly.setAttribute('stroke-width', '2.2');
+    poly.setAttribute('style', 'color: var(--accent)');
+    poly.setAttribute('points', points);
+    svg.append(poly);
+    wrap.append(svg);
+
+    for (const row of history.slice(0, 30)) {
+      const tr = document.createElement('tr');
+      const cells = [
+        formatDateTime(row.recorded_at),
+        `${row.servo_angle}°`,
+        row.control_mode,
+        row.solar_voltage !== null ? `${Number(row.solar_voltage).toFixed(2)}V / ${Number(row.solar_power ?? 0).toFixed(2)}W` : '—',
+        row.battery_voltage !== null ? `${Number(row.battery_voltage).toFixed(2)}V (${row.battery_percent ?? '—'}%)` : '—',
+        row.wifi_rssi_dbm !== null ? `${row.wifi_rssi_dbm} dBm` : '—'
+      ];
+      for (const text of cells) {
+        const td = document.createElement('td');
+        td.textContent = text;
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+  } catch (err) {
+    wrap.textContent = err.message || 'Could not load telemetry history.';
+  }
+}
+
+el('refreshHistoryBtn')?.addEventListener('click', loadActiveDeviceHistory);
+
+function renderAlertsView() {
+  const list = el('alertsList');
+  if (!list) return;
+  list.replaceChildren();
+  if (!alertsList.length) {
+    const empty = document.createElement('div');
+    empty.className = 'card empty-state';
+    empty.textContent = 'No alerts or notifications.';
+    list.append(empty);
+    return;
+  }
+
+  for (const alert of alertsList) {
+    const item = document.createElement('div');
+    item.className = 'alert-item';
+    const left = document.createElement('div');
+    const sev = document.createElement('span');
+    sev.className = 'severity-pill ' + (alert.severity || 'warning');
+    sev.textContent = alert.severity || 'warning';
+    const title = document.createElement('strong');
+    title.textContent = alert.title;
+    const msg = document.createElement('div');
+    msg.textContent = alert.message;
+    const meta = document.createElement('small');
+    meta.textContent = `${alert.device_id} · ${formatDateTime(alert.created_at)}`;
+    left.append(sev, title, msg, meta);
+
+    const right = document.createElement('div');
+    if (alert.acknowledged) {
+      const done = document.createElement('span');
+      done.className = 'badge';
+      done.textContent = 'Acknowledged';
+      right.append(done);
+    } else {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = 'Acknowledge';
+      btn.onclick = async () => {
+        await apiFetch(`/api/v2/alerts/${alert.id}/ack`, { method: 'POST' });
+        alert.acknowledged = true;
+        renderFleetSummary();
+        renderAlertsView();
+      };
+      right.append(btn);
+    }
+    item.append(left, right);
+    list.append(item);
+  }
+}
+
+el('ackAllAlertsBtn')?.addEventListener('click', async () => {
+  await apiFetch('/api/v2/alerts/ack-all', { method: 'POST' });
+  alertsList = alertsList.map(a => ({ ...a, acknowledged: true }));
+  renderFleetSummary();
+  renderAlertsView();
+});
+
+function renderProfileView() {
+  const grid = el('profileInfoGrid');
+  if (!grid || !authUser) return;
+  grid.replaceChildren();
+  const rows = [
+    ['Account Email', authUser.email || '—'],
+    ['User ID', authUser.id],
+    ['Registered Devices', String(devicesList.length)],
+    ['Account Created', formatDateTime(authUser.created_at)]
+  ];
+  for (const [label, val] of rows) {
+    const box = document.createElement('div');
+    const dt = document.createElement('dt');
+    dt.textContent = label;
+    const dd = document.createElement('dd');
+    dd.textContent = val;
+    box.append(dt, dd);
+    grid.append(box);
+  }
+}
+
+el('changePasswordForm')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!supabaseClient) return;
+  const password = el('newAccountPassword').value;
+  el('passwordChangeMsg').textContent = 'Updating password…';
+  try {
+    const { error } = await supabaseClient.auth.updateUser({ password });
+    if (error) throw error;
+    el('newAccountPassword').value = '';
+    el('passwordChangeMsg').textContent = 'Password updated successfully.';
+  } catch (err) {
+    el('passwordChangeMsg').textContent = err.message || 'Could not update password.';
+  }
+});
+
+// ============================================================================
+// TRACKING CONTROLS & 1-SECOND TELEMETRY LOOP
+// ============================================================================
 function setTarget(angle) {
   if (!el('target') || !el('desired')) return;
   el('target').value = Math.round(angle);
@@ -535,7 +1015,6 @@ function setTarget(angle) {
 async function send(command) {
   if (busy) return;
 
-  // Public visitors (not logged in) or users without a paired device can ONLY control demo simulation.
   if (!authUser || !pairedDevice || !bridge) {
     if ('angle' in command && (reading.mode !== 'manual' || !Number.isInteger(command.angle) || command.angle < 20 || command.angle > 160)) return;
     reading = { ...reading, ...command };
@@ -548,46 +1027,35 @@ async function send(command) {
   }
 
   if (!online) {
-    el('feedback').textContent = 'ESP8266 is offline. Waiting for connection.';
+    el('feedback').textContent = 'ESP8266 is offline. Waiting for device connection.';
     return;
   }
   if ('angle' in command && (reading.mode !== 'manual' || !Number.isInteger(command.angle) || command.angle < 20 || command.angle > 160)) return;
 
   const connection = bridge;
   busy = true;
-  el('feedback').textContent = 'Syncing command to Supabase & ESP8266…';
+  el('feedback').textContent = 'Sending command over Solstice Cloud…';
   render();
-  let acknowledged = false;
 
   try {
-    // 1. Persist desired mode / target angle in Supabase user_esp_devices
-    const patch = {};
-    if (command.mode) patch.control_mode = command.mode;
-    if (Number.isInteger(command.angle)) patch.target_angle = command.angle;
-    if (supabaseClient && Object.keys(patch).length) {
-      await supabaseClient
-        .from('user_esp_devices')
-        .update(patch)
-        .eq('user_id', authUser.id)
-        .eq('device_id', pairedDevice.device_id);
+    const cmdResp = await apiFetch(`/api/v2/devices/${encodeURIComponent(pairedDevice.device_id)}/command`, {
+      method: 'POST',
+      body: command
+    });
+    if (connection !== bridge) return;
+    if (cmdResp?.reading) {
+      reading = { ...reading, ...cmdResp.reading };
+      setTarget(reading.angle);
+    } else {
+      reading = { ...reading, ...command };
+      if ('angle' in command) setTarget(command.angle);
     }
-
-    // 2. Immediately dispatch to ESP8266 via server relay & get confirmed status
-    const cmdResp = await request(connection, '/command', command);
-    acknowledged = true;
-    const data = cmdResp?.reading || await request(connection, '/status');
-    if (connection !== bridge) return;
-    reading = { ...reading, ...data };
-    setTarget(reading.angle);
     el('feedback').textContent = command.mode
-      ? 'Tracking mode synced (' + reading.mode + ').'
-      : 'Servo angle confirmed at ' + reading.angle + '°.';
-  } catch {
+      ? `Tracking mode set to ${reading.mode} (${cmdResp.transport || 'cloud'}).`
+      : `Angle command sent (${reading.angle}° via ${cmdResp.transport || 'cloud'}).`;
+  } catch (err) {
     if (connection !== bridge) return;
-    if (acknowledged) online = false;
-    el('feedback').textContent = acknowledged
-      ? 'Command acknowledged. Telemetry is temporarily unavailable.'
-      : 'No command confirmation. Check the ESP8266 connection.';
+    el('feedback').textContent = err.message || 'No command confirmation. Check device connection.';
   } finally {
     busy = false;
     render();
@@ -619,11 +1087,13 @@ if (supabaseClient) {
   supabaseClient.auth.getSession().then(({ data }) => {
     authUser = data.session?.user || null;
     authReady = true;
-    renderAccount();
+    updateCornerControls();
     if (authUser) initializeAuthenticatedTracker();
+    else render();
   }).catch(() => {
     authReady = true;
-    renderAccount();
+    updateCornerControls();
+    render();
   });
 
   supabaseClient.auth.onAuthStateChange((event, session) => {
@@ -631,7 +1101,7 @@ if (supabaseClient) {
     const prevUserId = authUser?.id || null;
     authUser = nextUser;
     authReady = true;
-    renderAccount();
+    updateCornerControls();
     if (authUser && (event === 'SIGNED_IN' || authUser.id !== prevUserId)) {
       initializeAuthenticatedTracker();
     } else if (!authUser) {
@@ -641,10 +1111,9 @@ if (supabaseClient) {
   });
 } else {
   authReady = true;
-  renderAccount();
+  updateCornerControls();
 }
 
-// 1-second (1000ms) live telemetry loop from Supabase when logged in & paired, or demo simulation when logged out.
 let ticks = 0;
 setInterval(async () => {
   if (busy || polling) return;
@@ -668,29 +1137,23 @@ setInterval(async () => {
 
   polling = true;
   try {
-    const row = await fetchLatestSupabaseTelemetry();
-    if (connection !== bridge || busy) return;
+    const { data: row } = await supabaseClient
+      .from('esp_telemetry')
+      .select('*')
+      .eq('user_id', authUser.id)
+      .eq('device_id', pairedDevice.device_id)
+      .order('recorded_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
 
+    if (connection !== bridge || busy) return;
     if (row) {
-      const ageMs = row.recorded_at ? (Date.now() - new Date(row.recorded_at).getTime()) : Infinity;
-      if (ageMs < 8000) {
-        applyLiveTelemetryRow(row);
-      } else {
-        online = false;
-        render();
-        // Periodically try reconnecting the relay if offline
-        if (Date.now() - lastConnectAttemptAt > 5000) {
-          connectSavedDevice();
-        }
-      }
-    } else if (Date.now() - lastConnectAttemptAt > 5000) {
+      applyLiveTelemetryRow(row);
+    } else if (!pairedDevice.chip_id && pairedDevice.device_url && Date.now() - lastConnectAttemptAt > 5000) {
       connectSavedDevice();
     }
-  } catch {
-    if (connection !== bridge || busy) return;
-    online = false;
-    render();
-  } finally {
+  } catch { /* ignore transient poll errors */ }
+  finally {
     polling = false;
   }
 }, 1000);
@@ -708,24 +1171,10 @@ function highlightSection() {
 window.addEventListener('hashchange', highlightSection);
 highlightSection();
 
-// Add your Instagram, GitHub, and LinkedIn URLs here later.
-// Put your own URL in "me" and your friend's URL in "friend".
 const socialProfiles = {
-  instagram: {
-    title: 'Instagram',
-    me: '',
-    friend: ''
-  },
-  github: {
-    title: 'GitHub',
-    me: '',
-    friend: ''
-  },
-  linkedin: {
-    title: 'LinkedIn',
-    me: '',
-    friend: ''
-  }
+  instagram: { title: 'Instagram', me: '', friend: '' },
+  github: { title: 'GitHub', me: '', friend: '' },
+  linkedin: { title: 'LinkedIn', me: '', friend: '' }
 };
 
 const socialDialog = el('socialDialog');
@@ -735,14 +1184,9 @@ const socialDialogTitle = el('socialDialogTitle');
 function openSocialProfiles(platform) {
   const profile = socialProfiles[platform];
   if (!profile || !socialDialog || !socialAccountList) return;
-
   socialDialogTitle.textContent = profile.title;
   socialAccountList.replaceChildren();
-
-  [
-    ['me', 'My Account'],
-    ['friend', "Friend's Account"]
-  ].forEach(([key, label]) => {
+  [['me', 'My Account'], ['friend', "Friend's Account"]].forEach(([key, label]) => {
     const url = profile[key];
     const link = document.createElement('a');
     link.className = 'social-account-link';
@@ -759,7 +1203,6 @@ function openSocialProfiles(platform) {
     }
     socialAccountList.append(link);
   });
-
   socialDialog.showModal();
 }
 
