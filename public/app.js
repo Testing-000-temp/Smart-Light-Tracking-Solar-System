@@ -1172,9 +1172,9 @@ window.addEventListener('hashchange', highlightSection);
 highlightSection();
 
 const socialProfiles = {
-  instagram: { title: 'Instagram', dsdp: '', google: '' },
-  github: { title: 'GitHub', dsdp: '', google: '' },
-  linkedin: { title: 'LinkedIn', dsdp: '', google: '' }
+  instagram: { title: 'Instagram', dsdp: 'https://www.instagram.com/mr__power_boy_._/', google: 'https://www.instagram.com/_itz.google_/' },
+  github: { title: 'GitHub', dsdp: 'https://github.com/dsdp-4819', google: '' },
+  linkedin: { title: 'LinkedIn', dsdp: 'https://www.linkedin.com/in/satya-durga-prasad-devaguptapu-17226b374/', google: '' }
 };
 
 const socialDialog = el('socialDialog');
