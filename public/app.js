@@ -1172,9 +1172,9 @@ window.addEventListener('hashchange', highlightSection);
 highlightSection();
 
 const socialProfiles = {
-  instagram: { title: 'Instagram', me: '', friend: '' },
-  github: { title: 'GitHub', me: '', friend: '' },
-  linkedin: { title: 'LinkedIn', me: '', friend: '' }
+  instagram: { title: 'Instagram', dsdp: '', google: '' },
+  github: { title: 'GitHub', dsdp: '', google: '' },
+  linkedin: { title: 'LinkedIn', dsdp: '', google: '' }
 };
 
 const socialDialog = el('socialDialog');
@@ -1186,7 +1186,7 @@ function openSocialProfiles(platform) {
   if (!profile || !socialDialog || !socialAccountList) return;
   socialDialogTitle.textContent = profile.title;
   socialAccountList.replaceChildren();
-  [['me', 'My Account'], ['friend', "Friend's Account"]].forEach(([key, label]) => {
+  [['dsdp', 'dsdp'], ['google', "google"]].forEach(([key, label]) => {
     const url = profile[key];
     const link = document.createElement('a');
     link.className = 'social-account-link';
