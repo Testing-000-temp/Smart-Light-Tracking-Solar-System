@@ -22,6 +22,55 @@ let initializingForUserId = null;
 let pairingPollTimer = null;
 let pairingExpireTimer = null;
 
+// ---- Demo / Offline / Live state (UI only; nothing here is ever written to the database) ----
+let telemetryIntervalMs = 2000, dashLoaded = false, liveNow = false;
+const lastRowAt = {}, lastRx = {};
+const staleMs = () => Math.max(15000, 3 * telemetryIntervalMs);
+// A device is LIVE only while NEW authenticated telemetry rows keep arriving.
+function noteTelemetry(row) {
+  const id = row?.device_id, ts = row?.recorded_at;
+  if (!id || lastRowAt[id] === ts) return;
+  const first = !(id in lastRowAt);
+  lastRowAt[id] = ts;
+  const age = Date.now() - new Date(ts).getTime();
+  lastRx[id] = first && !(age < staleMs()) ? 0 : Date.now();
+}
+function isLive() {
+  return Boolean(bridge && online && pairedDevice && Date.now() - (lastRx[pairedDevice.device_id] || 0) < staleMs());
+}
+let toastTimer = 0;
+function toast(msg, kind) {
+  const t = document.getElementById('toast');
+  if (!t) return;
+  t.textContent = msg; t.dataset.kind = kind || 'info'; t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 4200);
+}
+function setWifiBars(dbm) {
+  const bars = document.getElementById('wifiBars');
+  if (bars) bars.dataset.level = dbm === null ? 0 : dbm > -55 ? 4 : dbm > -67 ? 3 : dbm > -75 ? 2 : dbm > -85 ? 1 : 0;
+}
+function setStatusBadge() {
+  const b = el('status');
+  if (!b) return;
+  const loading = Boolean(authUser && !bridge && !dashLoaded);
+  b.textContent = !authUser ? 'Demo mode' : loading ? 'Connecting…' : !bridge ? 'Not paired' : liveNow ? 'Live · Online' : 'Offline';
+  b.classList.toggle('live', liveNow);
+  b.classList.toggle('loading', loading);
+}
+function applyDevState() {
+  const s = liveNow ? 'live' : bridge ? 'offline' : authUser ? 'notpaired' : 'demo';
+  setStatusBadge();
+  const prev = document.body.dataset.devState;
+  if (prev === s) return;
+  document.body.dataset.devState = s;
+  if (!prev) return;
+  const v = el('view-dashboard');
+  if (v) { v.classList.remove('switching'); void v.offsetWidth; v.classList.add('switching'); setTimeout(() => v.classList.remove('switching'), 700); }
+  if (s === 'live') toast('Tracker connected. Showing LIVE data.', 'ok');
+  else if (prev === 'live') toast('Tracker went offline.', 'warn');
+}
+
 if (authConfigured && window.supabase?.createClient) {
   supabaseClient = window.supabase.createClient(authConfig.url, authConfig.publishableKey, {
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
@@ -77,6 +126,7 @@ function switchCloudView(viewName) {
   document.querySelectorAll('.v2-view').forEach(sec => {
     sec.hidden = sec.id !== 'view-' + viewName;
   });
+  if (viewName === 'temperature') loadTemperatureView();
   if (viewName === 'details') loadActiveDeviceDetails();
   if (viewName === 'config') loadActiveDeviceConfig();
   if (viewName === 'history') loadActiveDeviceHistory();
@@ -96,14 +146,12 @@ function updateCornerControls() {
   const guestNav = el('guestNav');
   const userNav = el('userNav');
   const cloudNav = el('cloudNav');
-  const fleetSummary = el('fleetSummary');
   const userChip = el('userEmailChip');
   const espPill = el('espStatusPill');
 
   if (guestNav) guestNav.hidden = Boolean(authUser);
   if (userNav) userNav.hidden = !authUser;
   if (cloudNav) cloudNav.hidden = !authUser;
-  if (fleetSummary) fleetSummary.hidden = !authUser;
   if (userChip) userChip.textContent = authUser?.email || '';
 
   if (!authUser) {
@@ -113,17 +161,15 @@ function updateCornerControls() {
   }
 
   if (espPill) {
-    espPill.classList.toggle('connected', Boolean(authUser && pairedDevice && online));
-    if (!authUser) {
-      espPill.textContent = 'ESP: Demo';
-    } else if (!pairedDevice) {
-      espPill.textContent = 'ESP: Not paired';
-    } else if (online) {
-      espPill.textContent = 'ESP: Connected (' + (pairedDevice.device_name || pairedDevice.device_id) + ')';
-    } else if (bridge) {
-      espPill.textContent = 'ESP: Offline (' + (pairedDevice.device_name || pairedDevice.device_id) + ')';
+    espPill.classList.toggle('connected', Boolean(authUser && pairedDevice && isLive()));
+    if (!authUser || !pairedDevice) {
+      espPill.textContent = 'No device paired';
+    } else if (isLive()) {
+      const bt = (pairedDevice.board_type || 'esp8266').toUpperCase();
+      espPill.textContent = `${bt}: LIVE (${pairedDevice.device_name || pairedDevice.device_id})`;
     } else {
-      espPill.textContent = 'ESP: Offline';
+      const bt = (pairedDevice.board_type || 'esp8266').toUpperCase();
+      espPill.textContent = `${bt}: Offline (${pairedDevice.device_name || pairedDevice.device_id})`;
     }
   }
 }
@@ -168,15 +214,48 @@ function renderFleetSummary() {
   }
 }
 
+let selectedBoardType = 'esp8266';
+let lastClaimedDeviceId = null;
+
+function setAddDeviceStep(step) {
+  if (el('pairStep1')) el('pairStep1').hidden = step !== 1;
+  if (el('cloudPairForm')) el('cloudPairForm').hidden = step !== 2;
+  if (el('pairingResultBox')) el('pairingResultBox').hidden = step < 3;
+  document.querySelectorAll('#pairStepper li').forEach(li => {
+    const n = Number(li.dataset.step);
+    li.classList.toggle('active', n === step);
+    li.classList.toggle('done', n < step);
+  });
+}
+
+function selectBoardCard(board) {
+  selectedBoardType = board === 'esp32' ? 'esp32' : 'esp8266';
+  const label = selectedBoardType === 'esp32' ? 'ESP32 DevKit' : 'ESP8266 NodeMCU';
+  document.querySelectorAll('.board-card').forEach(card => {
+    const active = card.dataset.board === selectedBoardType;
+    card.classList.toggle('selected', active);
+    card.setAttribute('aria-pressed', String(active));
+  });
+  if (el('pairBoardLabel')) el('pairBoardLabel').textContent = label;
+  if (el('provisionBoardName')) el('provisionBoardName').textContent = label;
+}
+
+document.querySelectorAll('.board-card').forEach(card => {
+  card.addEventListener('click', () => selectBoardCard(card.dataset.board));
+});
+
 function openAddDeviceModal() {
   if (!authUser) {
     location.href = '/auth?mode=signin';
     return;
   }
   stopPairingTimers();
+  lastClaimedDeviceId = null;
+  selectBoardCard('esp8266');
   setPairingTab('cloud');
-  if (el('pairingResultBox')) el('pairingResultBox').hidden = true;
+  setAddDeviceStep(1);
   if (el('cloudPairError')) el('cloudPairError').textContent = '';
+  if (el('pairOpenDashboardBtn')) el('pairOpenDashboardBtn').hidden = true;
   setDeviceModalError('');
   if (el('espDeviceId')) el('espDeviceId').value = pairedDevice?.device_id || authConfig.deviceId || 'solar-tracker-main';
   if (el('espDeviceUrl')) el('espDeviceUrl').value = pairedDevice?.device_url || '';
@@ -190,9 +269,26 @@ function setPairingTab(tab) {
   el('localPairTab')?.classList.toggle('primary', !isCloud);
   el('cloudPairTab')?.setAttribute('aria-selected', String(isCloud));
   el('localPairTab')?.setAttribute('aria-selected', String(!isCloud));
-  if (el('cloudPairForm')) el('cloudPairForm').hidden = !isCloud;
+  if (el('cloudPairFlow')) el('cloudPairFlow').hidden = !isCloud;
   if (el('deviceForm')) el('deviceForm').hidden = isCloud;
 }
+
+el('pairNextToStep2')?.addEventListener('click', () => setAddDeviceStep(2));
+el('pairBackToStep1')?.addEventListener('click', () => setAddDeviceStep(1));
+el('pairBackBtn2')?.addEventListener('click', () => setAddDeviceStep(1));
+el('pairRestartBtn')?.addEventListener('click', () => {
+  stopPairingTimers();
+  setAddDeviceStep(1);
+});
+el('pairOpenDashboardBtn')?.addEventListener('click', async () => {
+  const targetId = lastClaimedDeviceId;
+  stopPairingTimers();
+  el('deviceDialog')?.close();
+  if (targetId) {
+    await refreshDashboardState(targetId);
+    switchCloudView('dashboard');
+  }
+});
 
 el('cloudPairTab')?.addEventListener('click', () => setPairingTab('cloud'));
 el('localPairTab')?.addEventListener('click', () => setPairingTab('local'));
@@ -220,14 +316,28 @@ el('cloudPairForm')?.addEventListener('submit', async event => {
 
   try {
     const deviceName = el('cloudDeviceName').value.trim() || 'Solar Tracker';
+    const deviceLocation = el('cloudDeviceLocation')?.value.trim() || '';
+    const sensorType = el('cloudSensorType')?.value || 'none';
     const data = await apiFetch('/api/v2/pairing/create', {
       method: 'POST',
-      body: { deviceName }
+      body: {
+        deviceName,
+        deviceLocation,
+        boardType: selectedBoardType,
+        sensorType
+      }
     });
 
     el('generatedPairingCode').textContent = data.pairingCode;
     el('pairingCloudUrl').textContent = data.cloudUrl || location.origin;
-    el('pairingResultBox').hidden = false;
+    if (el('pairCredBoard')) el('pairCredBoard').textContent = selectedBoardType === 'esp32' ? 'ESP32 DevKit' : 'ESP8266 NodeMCU';
+    if (el('pairCredSensor')) el('pairCredSensor').textContent = sensorType === 'none' ? 'None' : sensorType.toUpperCase();
+    if (el('pairCredDeviceId')) el('pairCredDeviceId').textContent = 'Assigned on claim';
+    if (el('pairOpenDashboardBtn')) el('pairOpenDashboardBtn').hidden = true;
+    const vbox = el('pairVerifyBox');
+    if (vbox) vbox.dataset.state = 'waiting';
+    if (el('pairingVerifyTitle')) el('pairingVerifyTitle').textContent = 'Waiting for Device';
+    setAddDeviceStep(3);
 
     const expiresMs = new Date(data.expiresAt).getTime();
     const updateCountdown = () => {
@@ -235,10 +345,12 @@ el('cloudPairForm')?.addEventListener('submit', async event => {
       const mins = Math.floor(remaining / 60);
       const secs = String(remaining % 60).padStart(2, '0');
       if (remaining === 0) {
-        el('pairingCountdown').textContent = 'Pairing code expired. Generate a new code.';
+        if (vbox) vbox.dataset.state = 'failed';
+        if (el('pairingVerifyTitle')) el('pairingVerifyTitle').textContent = 'Connection Failed';
+        el('pairingCountdown').textContent = 'Pairing code expired. Click Start Over to generate a new code.';
         stopPairingTimers();
-      } else {
-        el('pairingCountdown').textContent = `Waiting for ESP8266 to connect… (expires in ${mins}:${secs})`;
+      } else if (vbox?.dataset.state === 'waiting') {
+        el('pairingCountdown').textContent = `Waiting for ${selectedBoardType.toUpperCase()} to connect… (expires in ${mins}:${secs})`;
       }
     };
     updateCountdown();
@@ -247,16 +359,28 @@ el('cloudPairForm')?.addEventListener('submit', async event => {
     pairingPollTimer = setInterval(async () => {
       try {
         const statusData = await apiFetch(`/api/v2/pairing/${encodeURIComponent(data.pairingCode)}/status`);
-        if (statusData.status === 'claimed' && statusData.claimedDeviceId) {
+        if (statusData.claimedDeviceId) {
+          lastClaimedDeviceId = statusData.claimedDeviceId;
+          if (el('pairCredDeviceId')) el('pairCredDeviceId').textContent = statusData.claimedDeviceId;
+        }
+        if (statusData.verificationState === 'connected') {
           stopPairingTimers();
-          el('pairingCountdown').textContent = `Device ${statusData.claimedDeviceId} paired and connected!`;
+          if (vbox) vbox.dataset.state = 'connected';
+          if (el('pairingVerifyTitle')) el('pairingVerifyTitle').textContent = 'Connected';
+          el('pairingCountdown').textContent = `${statusData.claimedDeviceId} (${(statusData.boardType || selectedBoardType).toUpperCase()}) verified and online!`;
+          setAddDeviceStep(5);
+          if (el('pairOpenDashboardBtn')) el('pairOpenDashboardBtn').hidden = false;
           await refreshDashboardState(statusData.claimedDeviceId);
-          setTimeout(() => {
-            if (el('deviceDialog').open) el('deviceDialog').close();
-          }, 1200);
-        } else if (statusData.status === 'expired') {
+        } else if (statusData.status === 'claimed' || statusData.verificationState === 'pairing') {
+          if (vbox) vbox.dataset.state = 'pairing';
+          if (el('pairingVerifyTitle')) el('pairingVerifyTitle').textContent = 'Pairing · Connecting to MQTT';
+          el('pairingCountdown').textContent = `Credentials claimed by ${statusData.claimedDeviceId || 'device'}. Waiting for first MQTT heartbeat…`;
+          setAddDeviceStep(5);
+        } else if (statusData.status === 'expired' || statusData.verificationState === 'failed') {
           stopPairingTimers();
-          el('pairingCountdown').textContent = 'Pairing code expired. Generate a new code.';
+          if (vbox) vbox.dataset.state = 'failed';
+          if (el('pairingVerifyTitle')) el('pairingVerifyTitle').textContent = 'Connection Failed';
+          el('pairingCountdown').textContent = 'Pairing code expired before device connected.';
         }
       } catch { /* ignore transient poll failure */ }
     }, 2000);
@@ -264,7 +388,7 @@ el('cloudPairForm')?.addEventListener('submit', async event => {
     el('cloudPairError').textContent = err.message || 'Could not generate pairing code.';
   } finally {
     el('generatePairingBtn').disabled = false;
-    el('generatePairingBtn').textContent = 'Generate Pairing Code';
+    el('generatePairingBtn').textContent = 'Generate Credentials';
   }
 });
 
@@ -313,6 +437,7 @@ el('headerSignOut')?.addEventListener('click', async () => {
   authUser = null;
   updateCornerControls();
   render();
+  if (activeView === 'temperature') loadTemperatureView();
 });
 
 el('activeDeviceSelect')?.addEventListener('change', async event => {
@@ -325,7 +450,7 @@ const sample = {
   angle: 45, mode: 'auto', eastLightDetected: true, westLightDetected: false,
   panelVolts: 16.9, panelAmps: 0.37, panelWatts: 6.25, panelShuntMv: 37,
   batteryVolts: 12.4, batteryAmps: 0.24, batteryShuntMv: 24,
-  batteryPercent: 78
+  batteryPercent: 78, wifiRssiDbm: -58, uptimeSeconds: 5025
 };
 const metrics = [
   ['watts','panelWatts','W',2], ['volts','panelVolts','V',2], ['amps','panelAmps','A',3], ['pvShunt','panelShuntMv','mV',2],
@@ -373,12 +498,25 @@ function renderLights(visible) {
     : 'Digital inputs report a light threshold, not intensity.';
 }
 
-function renderDiagnostics(visible) {
-  const signal = reading.wifiRssiDbm ?? pairedDevice?.wifi_rssi_dbm;
+function renderDiagnostics() {
+  const dev = pairedDevice || null;
+  const signal = liveNow ? (reading.wifiRssiDbm ?? dev?.wifi_rssi_dbm) : (bridge ? null : reading.wifiRssiDbm);
   const uptime = reading.uptimeSeconds;
-  el('wifi').textContent = visible && within(signal, -127, 0) ? Math.round(signal) + ' dBm' : '—';
+  const okSig = within(signal, -127, 0);
+  el('wifi').textContent = okSig ? Math.round(signal) + ' dBm' : '—';
+  setWifiBars(okSig ? signal : null);
   const parts = n => n >= 3600 ? Math.floor(n / 3600) + ' h ' + Math.floor(n % 3600 / 60) + ' min' : n >= 60 ? Math.floor(n / 60) + ' min ' + Math.floor(n % 60) + ' s' : Math.floor(n) + ' s';
-  el('uptime').textContent = visible && within(uptime, 0, Number.MAX_SAFE_INTEGER) ? parts(uptime) : '—';
+  el('uptime').textContent = within(uptime, 0, Number.MAX_SAFE_INTEGER) ? parts(uptime) : '—';
+  const ts = dev ? latestTelemetryMap[dev.device_id]?.recorded_at : null;
+  el('lastTelemetry').textContent = ts ? new Date(ts).toLocaleString() : '—';
+  el('diagDeviceId').textContent = dev?.device_id || '—';
+  const boardLabel = dev?.board_type === 'esp32' ? 'ESP32 DevKit' : dev?.board_type === 'esp8266' ? 'ESP8266 NodeMCU' : '—';
+  if (el('diagBoardType')) el('diagBoardType').textContent = boardLabel;
+  if (el('diagSubtitle')) el('diagSubtitle').textContent = dev ? `${boardLabel} health & link` : 'Controller health & link';
+  const sType = dev?.sensor_type && dev.sensor_type !== 'none' ? dev.sensor_type.toUpperCase() : 'None';
+  if (el('diagSensorType')) el('diagSensorType').textContent = dev ? sType : '—';
+  el('fwVersion').textContent = dev?.firmware_version || '—';
+  el('wifiSsid').textContent = dev?.wifi_ssid || '—';
 }
 
 let reading = { ...sample };
@@ -395,18 +533,30 @@ function syncSceneAngle(angleValue) {
   }
 }
 
+// Offline devices render clearly-labelled DEMO values; real readings are only shown while LIVE.
 function render() {
-  const visible = !bridge || online;
-  el('angle').textContent = el('summaryAngle').textContent = visible ? reading.angle + '°' : '—';
+  liveNow = isLive();
+  const real = reading;
+  if (bridge && !liveNow) reading = { ...sample };
+  try { renderCore(); } finally { reading = real; }
+  applyDevState();
+}
+
+function renderCore() {
+  const visible = true;
+  const ctl = !bridge || liveNow;
+  el('summaryAngle').textContent = reading.angle + '°';
+  el('angle').textContent = bridge && !liveNow ? '—' : reading.angle + '°';
+  document.querySelector('.dial')?.style.setProperty('--ang', (reading.angle - 90) + 'deg');
   renderLights(visible);
-  syncSceneAngle(visible ? reading.angle : null);
+  syncSceneAngle(bridge && !liveNow ? null : reading.angle);
 
   const manual = reading.mode === 'manual';
   el('auto').setAttribute('aria-pressed', visible && !manual);
   el('manual').setAttribute('aria-pressed', visible && manual);
-  el('auto').disabled = busy || !visible;
-  el('manual').disabled = busy || !visible;
-  el('target').disabled = busy || !visible || !manual;
+  el('auto').disabled = busy || !ctl;
+  el('manual').disabled = busy || !ctl;
+  el('target').disabled = busy || !ctl || !manual;
   el('apply').disabled = el('center').disabled = el('target').disabled;
 
   let found = false;
@@ -422,16 +572,16 @@ function render() {
 
   const flow = metric('batteryAmps');
   el('batteryFlow').textContent = !visible || !Number.isFinite(flow) ? '—' : Math.abs(flow) < 0.005 ? 'Idle' : flow > 0 ? 'Charging' : 'Discharging';
-  renderDiagnostics(visible);
+  renderDiagnostics();
 
-  el('electricalHelp').textContent = !bridge ? 'Simulated readings' : !online ? 'Device offline' : found ? 'Reported by the device' : 'Waiting for electrical readings.';
-  el('status').textContent = bridge ? (online ? 'Device online' : 'Device offline') : 'Demo mode';
-  el('status').classList.toggle('live', Boolean(bridge && online));
+  el('electricalHelp').textContent = !liveNow ? (bridge ? 'Device offline' : 'Simulated readings') : found ? 'Live from the device' : 'Waiting for electrical readings.';
   el('modeHelp').textContent = manual
     ? 'Choose an angle, then select Set angle.'
-    : bridge
+    : liveNow
       ? 'The device adjusts the angle using its light sensors.'
-      : 'The demo follows a simulated light source.';
+      : bridge
+        ? 'Device offline: showing demo values, controls paused.'
+        : 'The demo follows a simulated light source.';
   updateCornerControls();
   renderFleetSummary();
 }
@@ -440,16 +590,16 @@ function renderBattery(visible) {
   const value = reading.batteryPercent;
   const valid = visible && Number.isFinite(value) && value >= 0 && value <= 100;
   const display = valid ? Math.round(value) + '%' : '—';
-  const status = !bridge ? 'Demo reading' : !visible ? 'Device offline' :
+  const status = !bridge ? 'Sample reading' : !liveNow ? 'Device offline' :
     !valid ? 'Charge not reported' : value <= 20 ? 'Low charge' : 'Reported charge';
   for (const id of ['summaryBattery', 'batteryPercent', 'chargeNumber']) el(id).textContent = display;
   for (const id of ['summaryBatteryStatus', 'chargeState']) el(id).textContent = status;
   el('chargeFill').style.height = valid ? value + '%' : '0%';
   el('battery-charge').dataset.level = !valid ? 'unknown' : value === 0 ? 'empty' : value <= 20 ? 'low' : 'normal';
   el('chargeMeter').hidden = !valid;
+  el('battery-charge').dataset.flow = liveNow && Number(reading.batteryAmps) > 0.005 ? 'charging' : 'idle';
   if (valid) el('chargeMeter').value = value;
-  el('chargeHelp').textContent = !bridge ? 'Simulated battery reading.' : !visible
-    ? 'Waiting for the tracker to reconnect.' : valid
+  el('chargeHelp').textContent = !liveNow ? (bridge ? 'Waiting for the tracker to reconnect.' : 'Simulated battery reading.') : valid
       ? 'Charge estimate reported by the controller.' : 'The controller has not reported a charge estimate.';
 }
 
@@ -482,6 +632,7 @@ function telemetryRowToReading(row) {
 function applyLiveTelemetryRow(row) {
   if (!row || !Number.isFinite(Number(row.servo_angle))) return;
   latestTelemetryMap[row.device_id] = row;
+  noteTelemetry(row);
   if (!pairedDevice || row.device_id !== pairedDevice.device_id) return;
 
   const nextReading = telemetryRowToReading(row);
@@ -496,6 +647,7 @@ function applyLiveTelemetryRow(row) {
     pairedDevice.last_seen_at = row.recorded_at;
   }
   render();
+  if (activeView === 'temperature') loadTemperatureView();
 }
 
 function unsubscribeRealtime() {
@@ -548,6 +700,7 @@ function teardownLiveConnection() {
   recentEventsList = [];
   bridge = null;
   online = false;
+  dashLoaded = false;
   reading = { ...sample };
   setTarget(reading.angle);
 }
@@ -558,15 +711,20 @@ async function selectActiveDevice(deviceId) {
   pairedDevice = found;
   bridge = { deviceId: found.device_id };
   online = Boolean(found.is_connected);
-  reading = { ...sample, mode: found.control_mode || 'auto', angle: found.target_angle || 45 };
+  reading = { mode: found.control_mode || 'auto', angle: found.target_angle || 45 };
   try { localStorage.setItem('solstice-active-device', found.device_id); } catch {}
 
   const cachedTel = latestTelemetryMap[found.device_id];
   if (cachedTel) {
     reading = { ...reading, ...telemetryRowToReading(cachedTel) };
+    noteTelemetry(cachedTel);
   }
   setTarget(reading.angle);
   render();
+  apiFetch('/api/v2/devices/' + encodeURIComponent(found.device_id)).then(r => {
+    const ms = Number(r?.config?.telemetry_interval_ms);
+    if (ms >= 1000 && ms <= 60000) telemetryIntervalMs = ms;
+  }).catch(() => {});
 
   if (!found.chip_id && found.device_url) {
     await connectSavedDevice();
@@ -584,6 +742,7 @@ async function refreshDashboardState(preferredDeviceId) {
     latestTelemetryMap = dash.latestTelemetryByDevice || {};
     alertsList = dash.alerts || [];
     recentEventsList = dash.recentEvents || [];
+    dashLoaded = true;
 
     if (!devicesList.length) {
       pairedDevice = null;
@@ -601,6 +760,8 @@ async function refreshDashboardState(preferredDeviceId) {
     await selectActiveDevice(targetDev.device_id);
   } catch (err) {
     console.warn('Dashboard refresh error:', err);
+    dashLoaded = true;
+    render();
   }
 }
 
@@ -624,6 +785,7 @@ async function connectSavedDevice() {
     if (result.device) pairedDevice = { ...pairedDevice, ...result.device };
     online = Boolean(result.connected);
     if (result.reading) {
+      lastRx[pairedDevice.device_id] = Date.now();
       reading = { ...reading, ...result.reading };
       setTarget(reading.angle);
     }
@@ -740,6 +902,9 @@ async function loadActiveDeviceDetails() {
     const rows = [
       ['Device ID', dev.device_id],
       ['Device Name', dev.device_name || 'Solar Tracker'],
+      ['Board Type', dev.board_type === 'esp32' ? 'ESP32 DevKit' : 'ESP8266 NodeMCU'],
+      ['Temperature Sensor', dev.sensor_type && dev.sensor_type !== 'none' ? dev.sensor_type.toUpperCase() : 'None'],
+      ['Location', dev.location || '—'],
       ['Connection Status', dev.is_connected ? 'Online (Cloud)' : 'Offline'],
       ['Wi-Fi SSID', dev.wifi_ssid || '—'],
       ['Wi-Fi Signal', Number.isFinite(dev.wifi_rssi_dbm) ? `${dev.wifi_rssi_dbm} dBm` : '—'],
@@ -813,6 +978,7 @@ async function loadActiveDeviceConfig() {
       el('cfgStepAngle').value = cfg.step_angle ?? 5;
       el('cfgIntervalMs').value = cfg.telemetry_interval_ms ?? 2000;
       el('cfgLowBatt').value = cfg.low_battery_threshold ?? 20;
+      if (el('cfgSensorType')) el('cfgSensorType').value = cfg.sensor_type || pairedDevice?.sensor_type || 'none';
       el('cfgLdrActiveLow').checked = cfg.ldr_active_low !== false;
     }
   } catch { /* ignore */ }
@@ -834,16 +1000,178 @@ el('deviceConfigForm')?.addEventListener('submit', async event => {
         step_angle: Number(el('cfgStepAngle').value),
         telemetry_interval_ms: Number(el('cfgIntervalMs').value),
         low_battery_threshold: Number(el('cfgLowBatt').value),
+        sensor_type: el('cfgSensorType')?.value || 'none',
         ldr_active_low: el('cfgLdrActiveLow').checked
       }
     });
+    if (pairedDevice && el('cfgSensorType')) pairedDevice.sensor_type = el('cfgSensorType').value;
+    const bt = (pairedDevice?.board_type || 'esp8266').toUpperCase();
     el('configStatusMsg').textContent = res.pushedViaMqtt
-      ? 'Configuration saved and pushed to ESP8266 via MQTT TLS.'
+      ? `Configuration saved and pushed to ${bt} via MQTT TLS.`
       : 'Configuration saved in cloud (will sync when device connects via MQTT).';
   } catch (err) {
     el('configStatusMsg').textContent = err.message || 'Failed to save configuration.';
   }
 });
+
+function renderTempSvgChart(wrap, points, unit, strokeColor) {
+  wrap.replaceChildren();
+  if (!points.length) {
+    wrap.textContent = 'No Data Available';
+    return;
+  }
+  const W = 640, H = 180, P = 24;
+  const vals = points.map(p => p.v);
+  const minV = Math.min(...vals);
+  const maxV = Math.max(...vals);
+  const span = Math.max(1, maxV - minV);
+  const coords = points.map((p, i) => {
+    const x = P + (points.length === 1 ? (W - 2 * P) / 2 : (i / (points.length - 1)) * (W - 2 * P));
+    const y = H - P - ((p.v - minV) / span) * (H - 2 * P);
+    return [x, y];
+  });
+  const lineD = coords.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+  const areaD = `${lineD} L${coords[coords.length - 1][0].toFixed(1)},${H - P} L${coords[0][0].toFixed(1)},${H - P} Z`;
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('class', 'history-svg');
+  svg.setAttribute('aria-label', `Live ${unit} chart`);
+  const area = document.createElementNS(NS, 'path');
+  area.setAttribute('d', areaD);
+  area.setAttribute('fill', strokeColor);
+  area.setAttribute('fill-opacity', '0.14');
+  const path = document.createElementNS(NS, 'path');
+  path.setAttribute('d', lineD);
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', strokeColor);
+  path.setAttribute('stroke-width', '2.4');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  const lblMax = document.createElementNS(NS, 'text');
+  lblMax.setAttribute('x', '6'); lblMax.setAttribute('y', '16'); lblMax.setAttribute('fill', 'currentColor'); lblMax.setAttribute('font-size', '11');
+  lblMax.textContent = `${maxV.toFixed(1)}${unit}`;
+  const lblMin = document.createElementNS(NS, 'text');
+  lblMin.setAttribute('x', '6'); lblMin.setAttribute('y', String(H - 6)); lblMin.setAttribute('fill', 'currentColor'); lblMin.setAttribute('font-size', '11');
+  lblMin.textContent = `${minV.toFixed(1)}${unit}`;
+  svg.append(area, path, lblMax, lblMin);
+  wrap.append(svg);
+}
+
+async function loadTemperatureView() {
+  const tempVal = el('tempCurrentVal');
+  const tempUpdated = el('tempUpdatedAt');
+  const humCard = el('humidityKpiCard');
+  const humVal = el('humidityCurrentVal');
+  const humChartCard = el('humidityChartCard');
+  const sensorTypeEl = el('tempSensorTypeVal');
+  const boardEl = el('tempBoardVal');
+  const statusEl = el('tempSensorStatusVal');
+  const statusDetail = el('tempStatusDetail');
+  const badge = el('tempSensorBadge');
+  const emptyBox = el('tempEmptyState');
+  const tempWrap = el('tempChartWrap');
+  const humWrap = el('humidityChartWrap');
+  const tbody = el('tempTableBody');
+  if (!tempVal || !tbody) return;
+
+  tbody.replaceChildren();
+  if (!pairedDevice) {
+    tempVal.textContent = 'No Data Available';
+    if (tempUpdated) tempUpdated.textContent = 'Pair a device to view temperature readings';
+    if (humCard) humCard.hidden = true;
+    if (humChartCard) humChartCard.hidden = true;
+    if (sensorTypeEl) sensorTypeEl.textContent = 'None';
+    if (boardEl) boardEl.textContent = 'No device selected';
+    if (statusEl) statusEl.textContent = 'Not Configured';
+    if (badge) { badge.textContent = 'No device'; badge.classList.remove('live'); }
+    if (emptyBox) emptyBox.hidden = false;
+    if (tempWrap) tempWrap.textContent = 'No Data Available';
+    return;
+  }
+
+  const configuredSensor = (pairedDevice.sensor_type || 'none').toLowerCase();
+  const isDht22 = configuredSensor === 'dht22';
+  const boardLabel = pairedDevice.board_type === 'esp32' ? 'ESP32 DevKit' : 'ESP8266 NodeMCU';
+  if (sensorTypeEl) sensorTypeEl.textContent = configuredSensor === 'none' ? 'None' : configuredSensor.toUpperCase();
+  if (boardEl) boardEl.textContent = `${boardLabel} · ${pairedDevice.device_name || pairedDevice.device_id}`;
+  if (humCard) humCard.hidden = !isDht22;
+  if (humChartCard) humChartCard.hidden = !isDht22;
+
+  try {
+    const { history } = await apiFetch(`/api/v2/devices/${encodeURIComponent(pairedDevice.device_id)}/history?limit=60`);
+    const rows = Array.isArray(history) ? history : [];
+    const latest = rows[0] || latestTelemetryMap[pairedDevice.device_id] || null;
+    const validTemp = latest && latest.temperature_c !== null && latest.temperature_c !== undefined && Number.isFinite(Number(latest.temperature_c));
+    const validHum = isDht22 && latest && latest.humidity_pct !== null && latest.humidity_pct !== undefined && Number.isFinite(Number(latest.humidity_pct));
+    const sensorOnline = Boolean(pairedDevice.is_connected && latest?.sensor_status === 'online' && validTemp);
+
+    if (configuredSensor === 'none') {
+      tempVal.textContent = 'No Data Available';
+      if (tempUpdated) tempUpdated.textContent = 'No sensor configured on this device';
+      if (statusEl) statusEl.textContent = 'Not Configured';
+      if (statusDetail) statusDetail.textContent = 'Select DS18B20 or DHT22 in Configuration';
+      if (badge) { badge.textContent = 'No sensor'; badge.classList.remove('live'); }
+      if (emptyBox) emptyBox.hidden = false;
+    } else if (!validTemp || !pairedDevice.is_connected || latest?.sensor_status === 'offline' || latest?.sensor_status === 'error') {
+      tempVal.textContent = 'No Data Available';
+      if (tempUpdated) tempUpdated.textContent = latest?.recorded_at ? 'Last seen: ' + formatDateTime(latest.recorded_at) : 'No readings yet';
+      if (humVal) humVal.textContent = 'No Data Available';
+      if (statusEl) statusEl.textContent = 'Sensor Offline';
+      if (statusDetail) statusDetail.textContent = pairedDevice.is_connected ? 'Check sensor wiring or pin connection' : 'Tracker is offline';
+      if (badge) { badge.textContent = 'Sensor Offline'; badge.classList.remove('live'); }
+      if (emptyBox) emptyBox.hidden = false;
+    } else {
+      tempVal.textContent = `${Number(latest.temperature_c).toFixed(1)} °C`;
+      if (tempUpdated) tempUpdated.textContent = 'Updated ' + formatDateTime(latest.recorded_at);
+      if (isDht22 && humVal) humVal.textContent = validHum ? `${Number(latest.humidity_pct).toFixed(1)} %` : 'No Data Available';
+      if (statusEl) statusEl.textContent = 'Online';
+      if (statusDetail) statusDetail.textContent = 'Receiving live sensor telemetry';
+      if (badge) { badge.textContent = sensorOnline ? 'Sensor Online' : 'Stale'; badge.classList.toggle('live', sensorOnline); }
+      if (emptyBox) emptyBox.hidden = true;
+    }
+
+    const chronological = [...rows].reverse();
+    const tempPoints = chronological
+      .filter(r => r.temperature_c !== null && r.temperature_c !== undefined && Number.isFinite(Number(r.temperature_c)))
+      .map(r => ({ t: r.recorded_at, v: Number(r.temperature_c) }));
+    if (tempWrap) renderTempSvgChart(tempWrap, tempPoints, '°C', '#f97316');
+
+    if (isDht22 && humWrap) {
+      const humPoints = chronological
+        .filter(r => r.humidity_pct !== null && r.humidity_pct !== undefined && Number.isFinite(Number(r.humidity_pct)))
+        .map(r => ({ t: r.recorded_at, v: Number(r.humidity_pct) }));
+      renderTempSvgChart(humWrap, humPoints, '%', '#38bdf8');
+    }
+
+    const tempRows = rows.filter(r => r.temperature_c !== null || r.sensor_status === 'offline' || r.sensor_status === 'error').slice(0, 30);
+    if (!tempRows.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.textContent = 'No Data Available';
+      tr.append(td);
+      tbody.append(tr);
+    } else {
+      for (const r of tempRows) {
+        const tr = document.createElement('tr');
+        const tCell = document.createElement('td'); tCell.textContent = formatDateTime(r.recorded_at);
+        const tempCell = document.createElement('td');
+        tempCell.textContent = r.temperature_c !== null && r.temperature_c !== undefined ? `${Number(r.temperature_c).toFixed(1)} °C` : 'No Data Available';
+        const humCell = document.createElement('td');
+        humCell.textContent = (r.sensor_type === 'dht22' && r.humidity_pct !== null && r.humidity_pct !== undefined)
+          ? `${Number(r.humidity_pct).toFixed(1)} %`
+          : 'Not Available';
+        const sCell = document.createElement('td'); sCell.textContent = (r.sensor_type || configuredSensor).toUpperCase();
+        const stCell = document.createElement('td'); stCell.textContent = r.sensor_status === 'online' ? 'Online' : 'Sensor Offline';
+        tr.append(tCell, tempCell, humCell, sCell, stCell);
+        tbody.append(tr);
+      }
+    }
+  } catch (err) {
+    if (tempWrap) tempWrap.textContent = err.message || 'Could not load temperature history.';
+  }
+}
 
 async function loadActiveDeviceHistory() {
   const wrap = el('historyChartWrap');
@@ -1026,7 +1354,7 @@ async function send(command) {
     return;
   }
 
-  if (!online) {
+  if (!liveNow) {
     el('feedback').textContent = 'ESP8266 is offline. Waiting for device connection.';
     return;
   }
@@ -1158,6 +1486,8 @@ setInterval(async () => {
   }
 }, 1000);
 
+// Detect stale telemetry / resumed telemetry without any manual refresh
+setInterval(() => { if (isLive() !== liveNow) render(); }, 2000);
 render();
 
 const nav = Array.from(document.querySelectorAll('.section-nav a'));
@@ -1210,3 +1540,219 @@ document.querySelectorAll('[data-social]').forEach(button => {
   button.addEventListener('click', () => openSocialProfiles(button.dataset.social));
 });
 el('closeSocialDialog')?.addEventListener('click', () => socialDialog.close());
+
+/* ===== Liquid Glass UI: password show/hide (UI only; values are never read or changed) ===== */
+(() => {
+  const NS = 'http://www.w3.org/2000/svg';
+  const icon = off => {
+    const s = document.createElementNS(NS, 'svg');
+    s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('aria-hidden', 'true');
+    const add = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); s.append(n); };
+    add('path', { d: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z' });
+    add('circle', { cx: 12, cy: 12, r: 3 });
+    if (off) add('path', { d: 'M4 4l16 16' });
+    return s;
+  };
+  document.querySelectorAll('input[type="password"]').forEach(input => {
+    if (input.closest('.pw-field')) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'pw-field';
+    input.parentNode.insertBefore(wrap, input);
+    wrap.append(input);
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'pw-toggle';
+    btn.setAttribute('aria-label', 'Show password'); btn.setAttribute('aria-pressed', 'false'); btn.title = 'Show password';
+    btn.append(icon(false));
+    btn.addEventListener('mousedown', e => e.preventDefault()); // keep input focus & caret
+    btn.addEventListener('click', () => {
+      const show = input.type === 'password';
+      const a = input.selectionStart, b = input.selectionEnd;
+      input.type = show ? 'text' : 'password';
+      try { if (a !== null) input.setSelectionRange(a, b); } catch {}
+      btn.setAttribute('aria-pressed', String(show));
+      const label = show ? 'Hide password' : 'Show password';
+      btn.setAttribute('aria-label', label); btn.title = label;
+      btn.replaceChildren(icon(show));
+    });
+    wrap.append(btn);
+  });
+  // Re-hide passwords whenever a dialog closes
+  document.querySelectorAll('dialog').forEach(d => d.addEventListener('close', () => {
+    d.querySelectorAll('.pw-toggle[aria-pressed="true"]').forEach(b => b.click());
+  }));
+})();
+
+/* ===== Liquid Glass UI: mobile drawer (account + menu), desktop sidebar, animated active pill ===== */
+(() => {
+  const root = document.documentElement;
+  const nav = document.getElementById('cloudNav');
+  const drawer = document.getElementById('navDrawer');
+  if (!nav || !drawer) return;
+  const toggle = document.getElementById('menuToggle');
+  const overlay = document.getElementById('navOverlay');
+  const closeBtn = document.getElementById('menuClose');
+  const collapseBtn = document.getElementById('sidebarCollapse');
+  const pill = nav.querySelector('.nav-pill');
+  const actions = document.querySelector('.mast .header-actions');
+  const bar = actions?.parentElement;
+  const main = nav.parentElement;
+  const desktop = matchMedia('(min-width:1024px)');
+  const store = {
+    get: k => { try { return localStorage.getItem(k); } catch { return null; } },
+    set: (k, v) => { try { localStorage.setItem(k, v); } catch {} }
+  };
+
+  // On mobile the SAME existing nodes (listeners intact) move into the drawer; on desktop they go back.
+  function place() {
+    if (desktop.matches) {
+      if (nav.parentElement !== main) main.prepend(nav);
+      if (actions && bar && actions.parentElement !== bar) bar.append(actions);
+    } else {
+      document.getElementById('drawerNav').append(nav);
+      if (actions) document.getElementById('drawerAccount').append(actions);
+    }
+  }
+
+  let raf = 0;
+  const movePill = () => {
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(() => {
+      const active = nav.querySelector('.cloud-tab.active');
+      if (!pill || !active || !active.offsetHeight) return;
+      pill.style.transform = 'translateY(' + active.offsetTop + 'px)';
+      pill.style.height = active.offsetHeight + 'px';
+      pill.style.opacity = '1';
+    });
+  };
+
+  function setCollapsed(collapsed, persist) {
+    root.classList.toggle('sb-collapsed', collapsed);
+    if (collapseBtn) {
+      collapseBtn.setAttribute('aria-expanded', String(!collapsed));
+      collapseBtn.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
+    }
+    if (desktop.matches) toggle?.setAttribute('aria-expanded', String(!collapsed));
+    if (persist) store.set('solstice-sidebar', collapsed ? '1' : '0');
+    setTimeout(movePill, 480);
+  }
+
+  function setOpen(open, returnFocus) {
+    drawer.classList.toggle('open', open);
+    overlay?.classList.toggle('show', open);
+    document.body.classList.toggle('menu-open', open);
+    toggle?.setAttribute('aria-expanded', String(open));
+    if (open) { movePill(); closeBtn?.focus({ preventScroll: true }); }
+    else if (returnFocus) toggle?.focus({ preventScroll: true });
+  }
+
+  toggle?.addEventListener('click', () => {
+    if (desktop.matches) setCollapsed(!root.classList.contains('sb-collapsed'), true);
+    else setOpen(!drawer.classList.contains('open'), false);
+  });
+  collapseBtn?.addEventListener('click', () => setCollapsed(!root.classList.contains('sb-collapsed'), true));
+  closeBtn?.addEventListener('click', () => setOpen(false, true));
+  overlay?.addEventListener('click', () => setOpen(false, false));
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && drawer.classList.contains('open')) setOpen(false, true);
+  });
+  // Close after choosing a view, Add Device, Sign out or Sign in/up (Dark mode stays open so the change is visible)
+  drawer.addEventListener('click', e => {
+    if (e.target.closest('.cloud-tab, #addDeviceButton, #headerSignOut, a.header-btn')) setOpen(false, false);
+  });
+  nav.addEventListener('click', e => {
+    const tab = e.target.closest('.cloud-tab');
+    if (tab) store.set('solstice-view', tab.dataset.view || 'dashboard');
+  });
+  desktop.addEventListener('change', () => {
+    setOpen(false, false);
+    place();
+    toggle?.setAttribute('aria-expanded', desktop.matches ? String(!root.classList.contains('sb-collapsed')) : 'false');
+    movePill();
+  });
+
+  new MutationObserver(movePill).observe(nav, { subtree: true, attributes: true, attributeFilter: ['class'] });
+  addEventListener('resize', movePill);
+
+  let restored = false;
+  const restore = () => {
+    if (restored || nav.hidden) return;
+    restored = true;
+    const saved = store.get('solstice-view');
+    const tab = [...nav.querySelectorAll('.cloud-tab')].find(b => b.dataset.view === saved);
+    if (tab && saved !== 'dashboard') { try { switchCloudView(saved); } catch {} }
+    movePill();
+  };
+  new MutationObserver(restore).observe(nav, { attributes: true, attributeFilter: ['hidden'] });
+
+  root.classList.add('no-anim');
+  place();
+  nav.querySelectorAll('.cloud-tab').forEach((t, i) => t.style.setProperty('--i', i + 3));
+  document.getElementById('drawerAccount')?.style.setProperty('--i', 0);
+  setCollapsed(store.get('solstice-sidebar') === '1', false);
+  toggle?.setAttribute('aria-expanded', desktop.matches ? String(!root.classList.contains('sb-collapsed')) : 'false');
+  restore();
+  requestAnimationFrame(() => requestAnimationFrame(() => { root.classList.remove('no-anim'); movePill(); }));
+})();
+
+/* ===== Liquid Glass UI: motion (GPU-friendly; skipped for reduced-motion) ===== */
+(() => {
+  const still = matchMedia('(prefers-reduced-motion:reduce)').matches;
+  if (still) return;
+
+  // Smooth value transitions: flash only values that actually changed
+  const view = document.getElementById('view-dashboard');
+  if (view) {
+    const pending = new Set();
+    let queued = false;
+    new MutationObserver(list => {
+      for (const m of list) {
+        const t = m.target;
+        if (t.nodeType !== 1 || t.childNodes.length !== 1 || t.firstChild.nodeType !== 3) continue;
+        const txt = t.textContent;
+        if (t._v !== undefined && t._v !== txt) pending.add(t);
+        t._v = txt;
+      }
+      if (pending.size && !queued) {
+        queued = true;
+        requestAnimationFrame(() => {
+          pending.forEach(t => { t.classList.remove('tick'); });
+          requestAnimationFrame(() => {
+            pending.forEach(t => { t.classList.add('tick'); t.addEventListener('animationend', () => t.classList.remove('tick'), { once: true }); });
+            pending.clear(); queued = false;
+          });
+        });
+      }
+    }).observe(view, { childList: true, subtree: true });
+  }
+
+  // Scroll reveal
+  if ('IntersectionObserver' in window) {
+    const io = new IntersectionObserver(entries => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue;
+        io.unobserve(e.target);
+        e.target.classList.add('in');
+        setTimeout(() => e.target.classList.remove('reveal', 'in'), 1000);
+      }
+    }, { threshold: 0.08, rootMargin: '0px 0px -6% 0px' });
+    document.querySelectorAll('.intro, .card, .social-footer').forEach((n, i) => {
+      n.classList.add('reveal');
+      n.style.setProperty('--rd', Math.min(i, 6) * 55 + 'ms');
+      io.observe(n);
+    });
+  }
+
+  // Interactive light reflection following the mouse
+  let frame = 0;
+  document.addEventListener('pointermove', e => {
+    if (e.pointerType !== 'mouse' || frame) return;
+    const card = e.target.closest?.('.card');
+    if (!card) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      const r = card.getBoundingClientRect();
+      card.style.setProperty('--mx', (e.clientX - r.left) + 'px');
+      card.style.setProperty('--my', (e.clientY - r.top) + 'px');
+    });
+  }, { passive: true });
+})();

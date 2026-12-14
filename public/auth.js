@@ -128,3 +128,44 @@ el('authSignOutBtn')?.addEventListener('click', async () => {
   await supabaseClient.auth.signOut().catch(() => {});
   renderSessionState(null);
 });
+
+/* ===== Liquid Glass UI: password show/hide (UI only; values are never read or changed) ===== */
+(() => {
+  const NS = 'http://www.w3.org/2000/svg';
+  const icon = off => {
+    const s = document.createElementNS(NS, 'svg');
+    s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('aria-hidden', 'true');
+    const add = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); s.append(n); };
+    add('path', { d: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z' });
+    add('circle', { cx: 12, cy: 12, r: 3 });
+    if (off) add('path', { d: 'M4 4l16 16' });
+    return s;
+  };
+  document.querySelectorAll('input[type="password"]').forEach(input => {
+    if (input.closest('.pw-field')) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'pw-field';
+    input.parentNode.insertBefore(wrap, input);
+    wrap.append(input);
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'pw-toggle';
+    btn.setAttribute('aria-label', 'Show password'); btn.setAttribute('aria-pressed', 'false'); btn.title = 'Show password';
+    btn.append(icon(false));
+    btn.addEventListener('mousedown', e => e.preventDefault()); // keep input focus & caret
+    btn.addEventListener('click', () => {
+      const show = input.type === 'password';
+      const a = input.selectionStart, b = input.selectionEnd;
+      input.type = show ? 'text' : 'password';
+      try { if (a !== null) input.setSelectionRange(a, b); } catch {}
+      btn.setAttribute('aria-pressed', String(show));
+      const label = show ? 'Hide password' : 'Show password';
+      btn.setAttribute('aria-label', label); btn.title = label;
+      btn.replaceChildren(icon(show));
+    });
+    wrap.append(btn);
+  });
+  // Re-hide passwords whenever a dialog closes
+  document.querySelectorAll('dialog').forEach(d => d.addEventListener('close', () => {
+    d.querySelectorAll('.pw-toggle[aria-pressed="true"]').forEach(b => b.click());
+  }));
+})();

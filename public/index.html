@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="Solstice Cloud V2 is the remote IoT control dashboard for your ESP8266 solar tracker.">
+<meta name="description" content="Solstice Cloud V2 is the remote IoT control dashboard for your ESP8266 and ESP32 solar tracker.">
 <title>Solstice · Solar Tracker</title>
-<meta name="google-site-verification" content="Q5qfsFiE04eYS1-mEhsDIlnNa0oV5fkGXTvcHytVz7M" />" />
+<meta name="google-site-verification" content="Q5qfsFiE04eYS1-mEhsDIlnNa0oV5fkGXTvcHytVz7M" />
 <link rel="icon" href="mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
@@ -16,7 +16,7 @@
 <body>
 <header class="mast">
   <div class="bar">
-    <a class="brand" href="./"><img src="mark.svg" width="39" height="39" alt=""><span>Solstice<small>SOLAR TRACKER</small></span></a>
+    <div class="bar-left"><button id="menuToggle" type="button" class="icon-btn menu-toggle" aria-label="Toggle navigation menu" aria-controls="cloudNav" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="l1" d="M4 7h16"/><path class="l2" d="M4 12h16"/><path class="l3" d="M4 17h16"/></svg></button><a class="brand" href="./"><img src="mark.svg" width="39" height="39" alt=""><span>Solstice<small>SOLAR TRACKER</small></span></a></div>
     <div class="header-actions">
       <div id="guestNav" class="header-group">
         <a class="header-btn" href="/auth?mode=signin">Sign In</a>
@@ -32,26 +32,23 @@
     </div>
   </div>
 </header>
+<div id="navOverlay" class="nav-overlay" aria-hidden="true"></div>
+<aside id="navDrawer" class="nav-drawer" aria-label="Menu"><div class="drawer-head"><span class="drawer-title">Menu</span><button id="menuClose" type="button" class="icon-btn nav-close" aria-label="Close menu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div><div id="drawerAccount" class="drawer-account"></div><div id="drawerNav" class="drawer-nav"></div></aside>
+<div class="orb orb-a" aria-hidden="true"></div><div class="orb orb-b" aria-hidden="true"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 <main id="overview">
 <nav id="cloudNav" class="cloud-nav" aria-label="Solstice Cloud V2 views" hidden>
-  <button type="button" class="cloud-tab active" data-view="dashboard">Dashboard</button>
-  <button type="button" class="cloud-tab" data-view="devices">Devices <span id="navDeviceCount" class="tab-count">0</span></button>
-  <button type="button" class="cloud-tab" data-view="details">Device Details</button>
-  <button type="button" class="cloud-tab" data-view="config">Configuration</button>
-  <button type="button" class="cloud-tab" data-view="history">History</button>
-  <button type="button" class="cloud-tab" data-view="alerts">Alerts <span id="navAlertCount" class="tab-count alert-count" hidden>0</span></button>
-  <button type="button" class="cloud-tab" data-view="profile">Profile &amp; Settings</button>
+  <div class="nav-head"><span class="nav-title">Menu</span><button id="sidebarCollapse" type="button" class="icon-btn nav-collapse" aria-label="Collapse sidebar" aria-expanded="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button></div>
+  <span class="nav-pill" aria-hidden="true"></span>
+  <button type="button" class="cloud-tab active" data-view="dashboard" title="Dashboard"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg><span class="tab-label">Dashboard</span></button>
+  <button type="button" class="cloud-tab" data-view="temperature" title="Temperature"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 14.76V5a2 2 0 0 0-4 0v9.76a4 4 0 1 0 4 0z"/><path d="M12 11v6"/></svg><span class="tab-label">Temperature</span></button>
+  <button type="button" class="cloud-tab" data-view="devices" title="Devices"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg><span class="tab-label">Devices</span> <span id="navDeviceCount" class="tab-count">0</span></button>
+  <button type="button" class="cloud-tab" data-view="details" title="Device Details"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span class="tab-label">Device Details</span></button>
+  <button type="button" class="cloud-tab" data-view="config" title="Configuration"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M20 6h-2M4 12h4M20 12h-8M4 18h12M20 18h-2"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg><span class="tab-label">Configuration</span></button>
+  <button type="button" class="cloud-tab" data-view="history" title="History"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="tab-label">History</span></button>
+  <button type="button" class="cloud-tab" data-view="alerts" title="Alerts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9a6 6 0 0 1 12 0c0 6 2 7 2 7H4s2-1 2-7"/><path d="M10 20a2 2 0 0 0 4 0"/></svg><span class="tab-label">Alerts</span> <span id="navAlertCount" class="tab-count alert-count" hidden>0</span></button>
+  <button type="button" class="cloud-tab" data-view="profile" title="Profile &amp; Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/></svg><span class="tab-label">Profile &amp; Settings</span></button>
 </nav>
-
-<section id="fleetSummary" class="fleet-summary" aria-label="Fleet status summary" hidden>
-  <div class="card fleet-kpi"><span>Total devices</span><strong id="kpiTotal">0</strong></div>
-  <div class="card fleet-kpi"><span>Online</span><strong id="kpiOnline" class="kpi-online">0</strong></div>
-  <div class="card fleet-kpi"><span>Offline</span><strong id="kpiOffline">0</strong></div>
-  <div class="card fleet-kpi fleet-selector-card">
-    <label for="activeDeviceSelect">Active tracker <small id="activeLastSeen">Last seen: —</small></label>
-    <select id="activeDeviceSelect" aria-label="Select active solar tracker"></select>
-  </div>
-</section>
 
 <div id="view-dashboard" class="v2-view">
 <nav class="section-nav" aria-label="Dashboard sections">
@@ -62,7 +59,7 @@
 </nav>
 <div class="intro"><div><p class="eyebrow"><span></span> SINGLE-AXIS SOLAR TRACKER</p><h1>Tracker dashboard<span>.</span></h1><p class="subtitle">See your panel angle, battery charge, and electrical readings in one place.</p></div><span id="status" class="badge" role="status">Demo mode</span></div>
 <div class="snapshot" aria-label="Dashboard summary">
-<a class="card" href="#solar-angle"><span>Servo angle</span><strong id="summaryAngle">—</strong><small>Commanded position</small></a>
+<a class="card" href="#solar-angle"><i class="dial" aria-hidden="true"><b></b></i><span>Servo angle</span><strong id="summaryAngle">—</strong><small>Commanded position</small></a>
 <a class="card" href="#power-voltage"><span>Panel power</span><strong id="summaryWatts">—</strong><small>Electrical readings</small></a>
 <a class="card" href="#power-voltage"><span>Panel voltage</span><strong id="summaryVolts">—</strong><small>Electrical readings</small></a>
 <a class="card battery-summary" href="#battery-charge"><span>Battery charge</span><strong id="summaryBattery">—</strong><small id="summaryBatteryStatus">Charge level</small></a>
@@ -114,11 +111,62 @@
 </section>
 </div>
 <section class="card diagnostics" aria-labelledby="diagTitle">
-<div class="sectionhead"><div><p class="eyebrow">CONTROLLER</p><h2 id="diagTitle">Device diagnostics</h2></div><p>ESP8266 health &amp; link</p></div>
-<dl><div><dt>Wi-Fi signal</dt><dd id="wifi">—</dd></div><div><dt>Uptime</dt><dd id="uptime">—</dd></div></dl>
+<div class="sectionhead"><div><p class="eyebrow">CONTROLLER</p><h2 id="diagTitle">Device diagnostics</h2></div><p id="diagSubtitle">Controller health &amp; link</p></div>
+<dl><div><dt>Wi-Fi signal</dt><dd><span id="wifi">—</span><span id="wifiBars" class="wifi-bars" data-level="0" aria-hidden="true"><i></i><i></i><i></i><i></i></span></dd></div><div><dt>Uptime</dt><dd id="uptime">—</dd></div>
+<div><dt>Last telemetry</dt><dd id="lastTelemetry">—</dd></div><div><dt>Device ID</dt><dd id="diagDeviceId">—</dd></div>
+<div><dt>Board</dt><dd id="diagBoardType">—</dd></div><div><dt>Temp sensor</dt><dd id="diagSensorType">—</dd></div>
+<div><dt>Firmware</dt><dd id="fwVersion">—</dd></div><div><dt>Wi-Fi network</dt><dd id="wifiSsid">—</dd></div></dl>
 </section>
-<p class="hardware-note"><strong>ㅤㅤㅤDept of DEEE ⚡ㅤㅤㅤ</strong> ㅤfinal year project.ㅤㅤㅤㅤyear of 2024 - 27ㅤ</p>
 </div>
+
+<section id="view-temperature" class="v2-view v2-panel" hidden>
+  <div class="sectionhead">
+    <div><p class="eyebrow">ENVIRONMENTAL TELEMETRY</p><h2>Temperature &amp; humidity</h2></div>
+    <span id="tempSensorBadge" class="badge">No sensor</span>
+  </div>
+  <div class="temp-kpi-grid">
+    <div class="card temp-kpi-card">
+      <span class="temp-kpi-label">Current temperature</span>
+      <strong id="tempCurrentVal" class="temp-kpi-value">—</strong>
+      <small id="tempUpdatedAt">No Data Available</small>
+    </div>
+    <div id="humidityKpiCard" class="card temp-kpi-card" hidden>
+      <span class="temp-kpi-label">Current humidity</span>
+      <strong id="humidityCurrentVal" class="temp-kpi-value">—</strong>
+      <small id="humiditySubNote">DHT22 relative humidity</small>
+    </div>
+    <div class="card temp-kpi-card">
+      <span class="temp-kpi-label">Sensor type</span>
+      <strong id="tempSensorTypeVal" class="temp-kpi-value-sm">None</strong>
+      <small id="tempBoardVal">—</small>
+    </div>
+    <div class="card temp-kpi-card">
+      <span class="temp-kpi-label">Sensor status</span>
+      <strong id="tempSensorStatusVal" class="temp-kpi-value-sm">Not Configured</strong>
+      <small id="tempStatusDetail">Select DS18B20 or DHT22 in device configuration</small>
+    </div>
+  </div>
+  <div id="tempEmptyState" class="card temp-empty-card" hidden>
+    <h3 id="tempEmptyTitle">No temperature sensor data</h3>
+    <p id="tempEmptyMsg">No Data Available. Connect a DS18B20 or DHT22 sensor and select it in Device Configuration.</p>
+  </div>
+  <div class="card chart-card">
+    <div class="sectionhead"><div><p class="eyebrow">LIVE STREAM</p><h3>Temperature history (°C)</h3></div></div>
+    <div id="tempChartWrap" class="history-chart-wrap"></div>
+  </div>
+  <div id="humidityChartCard" class="card chart-card" hidden>
+    <div class="sectionhead"><div><p class="eyebrow">DHT22 STREAM</p><h3>Humidity history (%)</h3></div></div>
+    <div id="humidityChartWrap" class="history-chart-wrap"></div>
+  </div>
+  <div class="card table-card">
+    <div class="table-scroll">
+      <table class="history-table">
+        <thead><tr><th>Time</th><th>Temperature</th><th id="humidityTableCol">Humidity</th><th>Sensor</th><th>Status</th></tr></thead>
+        <tbody id="tempTableBody"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
 
 <section id="view-devices" class="v2-view v2-panel" hidden>
   <div class="sectionhead">
@@ -161,6 +209,14 @@
       <div><label for="cfgStepAngle">Manual step angle (°)</label><input id="cfgStepAngle" type="number" min="1" max="45" value="5" required></div>
       <div><label for="cfgIntervalMs">Telemetry interval (ms)</label><input id="cfgIntervalMs" type="number" min="1000" max="60000" step="500" value="2000" required></div>
       <div><label for="cfgLowBatt">Low battery alert (%)</label><input id="cfgLowBatt" type="number" min="0" max="100" value="20" required></div>
+      <div>
+        <label for="cfgSensorType">Temperature sensor</label>
+        <select id="cfgSensorType">
+          <option value="none">None</option>
+          <option value="ds18b20">DS18B20 (Temperature °C)</option>
+          <option value="dht22">DHT22 (Temp °C &amp; Humidity %)</option>
+        </select>
+      </div>
       <div class="checkbox-field"><label for="cfgLdrActiveLow"><input id="cfgLdrActiveLow" type="checkbox" checked> Digital LDR modules are active-LOW</label></div>
     </div>
     <p id="configStatusMsg" class="v2-status-msg" role="status"></p>
@@ -218,31 +274,119 @@
 </footer>
 </main>
 
-<dialog id="deviceDialog" aria-labelledby="deviceDialogTitle">
-  <div class="dialog-head"><h2 id="deviceDialogTitle">Add ESP8266 Device</h2><button id="closeDeviceDialog" type="button" aria-label="Close device pairing">✕</button></div>
+<dialog id="deviceDialog" class="add-device-dialog" aria-labelledby="deviceDialogTitle">
+  <div class="dialog-head"><h2 id="deviceDialogTitle">Add Solar Tracker Device</h2><button id="closeDeviceDialog" type="button" aria-label="Close device pairing">✕</button></div>
   <div class="auth-tabs" role="tablist" aria-label="Pairing mode">
-    <button id="cloudPairTab" type="button" class="primary" aria-selected="true">Cloud Pairing (Anywhere)</button>
+    <button id="cloudPairTab" type="button" class="primary" aria-selected="true">Cloud Pairing (ESP8266 / ESP32)</button>
     <button id="localPairTab" type="button" aria-selected="false">Local LAN (Legacy)</button>
   </div>
 
-  <form id="cloudPairForm">
-    <p class="pair-help">Generate a single-use pairing code (valid 10 minutes), then enter it in your ESP8266 setup portal (<code>192.168.4.1</code>) alongside your Router &amp; Mobile Hotspot Wi-Fi.</p>
-    <label for="cloudDeviceName">Device name</label>
-    <input id="cloudDeviceName" type="text" value="Rooftop Solar Tracker" maxlength="64" required>
-    <div class="dialog-actions"><button id="generatePairingBtn" class="primary" type="submit">Generate Pairing Code</button></div>
-    <div id="pairingResultBox" class="pairing-result" hidden>
-      <div class="pairing-code-row">
-        <div><small>ONE-TIME PAIRING CODE</small><strong id="generatedPairingCode">—</strong></div>
-        <button id="copyPairingCodeBtn" type="button">Copy code</button>
+  <div id="cloudPairFlow">
+    <ol class="pair-stepper" id="pairStepper" aria-label="Add device steps">
+      <li class="active" data-step="1"><span>1</span>Board</li>
+      <li data-step="2"><span>2</span>Details</li>
+      <li data-step="3"><span>3</span>Credentials</li>
+      <li data-step="4"><span>4</span>Provision</li>
+      <li data-step="5"><span>5</span>Verify</li>
+    </ol>
+
+    <!-- Step 1: Select Board Type -->
+    <div id="pairStep1" class="pair-step">
+      <p class="pair-help">Select your microcontroller board before pairing. This is saved permanently to your device record.</p>
+      <div class="board-select-grid" role="radiogroup" aria-label="Select microcontroller board">
+        <button type="button" class="board-card selected" data-board="esp8266" aria-pressed="true">
+          <div class="board-art" aria-hidden="true">
+            <svg viewBox="0 0 120 72" fill="none">
+              <rect x="8" y="8" width="104" height="56" rx="8" stroke="currentColor" stroke-width="2" fill="currentColor" fill-opacity="0.06"/>
+              <rect x="20" y="18" width="32" height="36" rx="4" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M62 24h36M62 32h28M62 40h34M62 48h22" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              <circle cx="14" cy="14" r="2.2" fill="currentColor"/><circle cx="106" cy="14" r="2.2" fill="currentColor"/>
+              <circle cx="14" cy="58" r="2.2" fill="currentColor"/><circle cx="106" cy="58" r="2.2" fill="currentColor"/>
+            </svg>
+          </div>
+          <strong>ESP8266 NodeMCU</strong>
+          <span>2.4 GHz Wi-Fi · 1× ADC (A0) · GPIO2 Servo · D5/D6 LDRs · I2C INA219 · DS18B20/DHT22</span>
+        </button>
+        <button type="button" class="board-card" data-board="esp32" aria-pressed="false">
+          <div class="board-art" aria-hidden="true">
+            <svg viewBox="0 0 120 72" fill="none">
+              <rect x="8" y="6" width="104" height="60" rx="8" stroke="currentColor" stroke-width="2" fill="currentColor" fill-opacity="0.06"/>
+              <rect x="18" y="16" width="38" height="40" rx="4" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M66 22h34M66 30h34M66 38h28M66 46h32" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              <path d="M26 24h22v24H26z" stroke="currentColor" stroke-width="1.4" stroke-dasharray="3 2"/>
+              <circle cx="14" cy="12" r="2.2" fill="currentColor"/><circle cx="106" cy="12" r="2.2" fill="currentColor"/>
+              <circle cx="14" cy="60" r="2.2" fill="currentColor"/><circle cx="106" cy="60" r="2.2" fill="currentColor"/>
+            </svg>
+          </div>
+          <strong>ESP32 DevKit</strong>
+          <span>Dual-core Wi-Fi · 12-bit ADC1 · GPIO18 Servo · GPIO26/27 LDRs · I2C INA219 · DS18B20/DHT22</span>
+        </button>
       </div>
-      <div class="pairing-meta">
-        <span>Cloud URL: <code id="pairingCloudUrl">—</code></span>
-        <button id="copyCloudUrlBtn" type="button">Copy URL</button>
-      </div>
-      <p id="pairingCountdown" class="pairing-status" role="status">Waiting for ESP8266 to connect…</p>
+      <div class="dialog-actions"><button type="button" id="pairNextToStep2" class="primary">Continue to Device Info</button></div>
     </div>
-    <p id="cloudPairError" class="auth-error" role="alert"></p>
-  </form>
+
+    <!-- Step 2: Device Information & Temperature Sensor -->
+    <form id="cloudPairForm" class="pair-step" hidden>
+      <div class="pair-selected-pill">Board: <strong id="pairBoardLabel">ESP8266 NodeMCU</strong> <button type="button" id="pairBackToStep1" class="link-btn">Change</button></div>
+      <label for="cloudDeviceName">Device name</label>
+      <input id="cloudDeviceName" type="text" value="Rooftop Solar Tracker" maxlength="64" required>
+      <label for="cloudDeviceLocation">Device location <small>(optional)</small></label>
+      <input id="cloudDeviceLocation" type="text" placeholder="e.g., Roof Array A, Lab Terrace" maxlength="96">
+      <label for="cloudSensorType">Temperature sensor</label>
+      <select id="cloudSensorType">
+        <option value="none">None (Solar telemetry only)</option>
+        <option value="ds18b20">DS18B20 (OneWire waterproof probe · °C)</option>
+        <option value="dht22">DHT22 (Temperature °C + Humidity %)</option>
+      </select>
+      <p id="cloudPairError" class="auth-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="pairBackBtn2">Back</button>
+        <button id="generatePairingBtn" class="primary" type="submit">Generate Credentials</button>
+      </div>
+    </form>
+
+    <!-- Step 3, 4, 5, 6: Credentials, Provisioning, Verification & Open Dashboard -->
+    <div id="pairingResultBox" class="pair-step" hidden>
+      <div class="pairing-result">
+        <div class="pairing-code-row">
+          <div><small>ONE-TIME PAIRING CODE (10 MIN)</small><strong id="generatedPairingCode">—</strong></div>
+          <button id="copyPairingCodeBtn" type="button">Copy code</button>
+        </div>
+        <div class="pairing-meta">
+          <span>Cloud URL: <code id="pairingCloudUrl">—</code></span>
+          <button id="copyCloudUrlBtn" type="button">Copy URL</button>
+        </div>
+        <div class="pairing-summary-tags">
+          <span>Board: <strong id="pairCredBoard">ESP8266</strong></span>
+          <span>Sensor: <strong id="pairCredSensor">None</strong></span>
+          <span>Device ID: <code id="pairCredDeviceId">Assigned on claim</code></span>
+        </div>
+      </div>
+
+      <div class="provision-box">
+        <h4>Wi-Fi &amp; MQTT Provisioning</h4>
+        <ol id="provisionStepsList">
+          <li>Power on your <strong id="provisionBoardName">ESP8266 NodeMCU</strong> and connect to its setup Wi-Fi AP <code>Solstice-Setup-XXXX</code>.</li>
+          <li>Open <code>http://192.168.4.1</code> in your browser. Enter your <strong>Wi-Fi Router</strong> and optional <strong>Mobile Hotspot</strong> credentials.</li>
+          <li>Paste the <strong>Cloud URL</strong> and <strong>Pairing Code</strong> above, then click <strong>Save &amp; Connect</strong>.</li>
+          <li>The board authenticates over HTTPS, receives its permanent Device ID &amp; MQTT TLS credentials, and publishes live telemetry.</li>
+        </ol>
+      </div>
+
+      <div class="verify-box" id="pairVerifyBox" data-state="waiting">
+        <div class="verify-head">
+          <span class="verify-dot" aria-hidden="true"></span>
+          <strong id="pairingVerifyTitle">Waiting for Device</strong>
+        </div>
+        <p id="pairingCountdown" class="pairing-status" role="status">Waiting for your board to claim the pairing code…</p>
+      </div>
+
+      <div class="dialog-actions">
+        <button type="button" id="pairRestartBtn">Start Over</button>
+        <button type="button" id="pairOpenDashboardBtn" class="primary" hidden>Open Device Dashboard</button>
+      </div>
+    </div>
+  </div>
 
   <form id="deviceForm" hidden>
     <p id="deviceDialogMessage" role="status">Legacy same-network HTTP Basic Auth pairing.</p>

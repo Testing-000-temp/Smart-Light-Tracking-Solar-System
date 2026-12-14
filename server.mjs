@@ -280,12 +280,36 @@ function clampAngle(value, min = 20, max = 160) {
   return Math.min(max, Math.max(min, num));
 }
 
+function normalizeBoardType(val, fallback = 'esp8266') {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'esp32' || s === 'esp32-devkit' || s === 'esp32_devkit') return 'esp32';
+  if (s === 'esp8266' || s === 'nodemcu' || s === 'esp8266-nodemcu') return 'esp8266';
+  return fallback;
+}
+
+function normalizeSensorType(val, fallback = 'none') {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'ds18b20' || s === 'dht22' || s === 'none') return s;
+  return fallback;
+}
+
+function normalizeSensorStatus(val, sensorType, tempC) {
+  if (sensorType === 'none') return 'none';
+  const s = String(val || '').trim().toLowerCase();
+  if (tempC === null) return s === 'error' ? 'error' : 'offline';
+  if (['online', 'offline', 'none', 'error'].includes(s)) return s;
+  return 'online';
+}
+
 function sanitizeDevice(row) {
   if (!row) return null;
   return {
     id: row.id,
     device_id: row.device_id,
     device_name: row.device_name || 'Solar Tracker',
+    board_type: normalizeBoardType(row.board_type, 'esp8266'),
+    sensor_type: normalizeSensorType(row.sensor_type, 'none'),
+    location: row.location || null,
     chip_id: row.chip_id || null,
     device_url: row.device_url || '',
     firmware_version: row.firmware_version || null,
@@ -350,25 +374,55 @@ async function verifyDeviceCredential(deviceId, rawSecret) {
 
 function mapTelemetryRow(userId, deviceId, data) {
   const angle = Number.isFinite(Number(data.servo_angle)) ? Number(data.servo_angle)
-    : Number.isFinite(Number(data.angle)) ? Number(data.angle) : 45;
+    : Number.isFinite(Number(data.servoAngle)) ? Number(data.servoAngle)
+      : Number.isFinite(Number(data.angle)) ? Number(data.angle) : 45;
   const mode = ['auto', 'manual'].includes(data.control_mode) ? data.control_mode
     : ['auto', 'manual'].includes(data.mode) ? data.mode : 'auto';
 
   const panelVolts = Number.isFinite(Number(data.panelVolts)) ? Number(data.panelVolts)
-    : Number.isFinite(Number(data.solar_voltage)) ? Number(data.solar_voltage) : null;
+    : Number.isFinite(Number(data.panelVoltage)) ? Number(data.panelVoltage)
+      : Number.isFinite(Number(data.solar_voltage)) ? Number(data.solar_voltage) : null;
+  const loadVolts = Number.isFinite(Number(data.loadVolts)) ? Number(data.loadVolts)
+    : Number.isFinite(Number(data.loadVoltage)) ? Number(data.loadVoltage)
+      : Number.isFinite(Number(data.load_voltage)) ? Number(data.load_voltage) : null;
   const panelAmps = Number.isFinite(Number(data.panelAmps)) ? Number(data.panelAmps)
-    : Number.isFinite(Number(data.solar_current)) ? Number(data.solar_current) : null;
+    : Number.isFinite(Number(data.current)) ? Number(data.current)
+      : Number.isFinite(Number(data.solar_current)) ? Number(data.solar_current) : null;
   const panelWatts = Number.isFinite(Number(data.panelWatts)) ? Number(data.panelWatts)
-    : Number.isFinite(Number(data.solar_power)) ? Number(data.solar_power)
-      : (panelVolts !== null && panelAmps !== null ? panelVolts * panelAmps : null);
+    : Number.isFinite(Number(data.power)) ? Number(data.power)
+      : Number.isFinite(Number(data.solar_power)) ? Number(data.solar_power)
+        : (panelVolts !== null && panelAmps !== null ? panelVolts * panelAmps : null);
 
   const batteryVolts = Number.isFinite(Number(data.batteryVolts)) ? Number(data.batteryVolts)
-    : Number.isFinite(Number(data.battery_voltage)) ? Number(data.battery_voltage) : null;
+    : Number.isFinite(Number(data.batteryVoltage)) ? Number(data.batteryVoltage)
+      : Number.isFinite(Number(data.battery_voltage)) ? Number(data.battery_voltage) : null;
   const batteryAmps = Number.isFinite(Number(data.batteryAmps)) ? Number(data.batteryAmps)
     : Number.isFinite(Number(data.battery_current)) ? Number(data.battery_current) : null;
   const batteryWatts = Number.isFinite(Number(data.batteryWatts)) ? Number(data.batteryWatts)
     : Number.isFinite(Number(data.battery_power)) ? Number(data.battery_power)
       : (batteryVolts !== null && batteryAmps !== null ? batteryVolts * batteryAmps : null);
+  const batteryPct = Number.isFinite(Number(data.batteryPercent)) ? Number(data.batteryPercent)
+    : Number.isFinite(Number(data.batteryPercentage)) ? Number(data.batteryPercentage)
+      : Number.isFinite(Number(data.battery_percent)) ? Number(data.battery_percent) : null;
+
+  const boardType = data.boardType || data.board_type ? normalizeBoardType(data.boardType || data.board_type, null) : null;
+  const sensorType = normalizeSensorType(data.sensorType || data.sensor_type, 'none');
+  const rawTemp = data.temperature ?? data.temperatureC ?? data.temperature_c;
+  const parsedTemp = rawTemp === null || rawTemp === undefined || rawTemp === '' ? null : Number(rawTemp);
+  const tempC = sensorType !== 'none' && parsedTemp !== null && Number.isFinite(parsedTemp) && parsedTemp >= -55 && parsedTemp <= 125
+    ? Math.round(parsedTemp * 100) / 100
+    : null;
+  const rawHum = data.humidity ?? data.humidityPct ?? data.humidity_pct;
+  const parsedHum = rawHum === null || rawHum === undefined || rawHum === '' ? null : Number(rawHum);
+  const humidityPct = sensorType === 'dht22' && parsedHum !== null && Number.isFinite(parsedHum) && parsedHum >= 0 && parsedHum <= 100
+    ? Math.round(parsedHum * 100) / 100
+    : null;
+  const sensorStatus = normalizeSensorStatus(data.sensorStatus || data.sensor_status, sensorType, tempC);
+
+  const wifiRssi = Number.isFinite(Number(data.wifiRssiDbm)) ? Number(data.wifiRssiDbm)
+    : Number.isFinite(Number(data.wifiRSSI)) ? Number(data.wifiRSSI) : null;
+  const uptimeSec = Number.isFinite(Number(data.uptimeSeconds)) ? Number(data.uptimeSeconds)
+    : Number.isFinite(Number(data.uptime)) ? Number(data.uptime) : null;
 
   const eastBool = typeof data.eastLightDetected === 'boolean' ? data.eastLightDetected
     : typeof data.east_light_detected === 'boolean' ? data.east_light_detected : null;
@@ -387,12 +441,18 @@ function mapTelemetryRow(userId, deviceId, data) {
   return {
     user_id: userId,
     device_id: deviceId,
+    board_type: boardType,
+    temperature_c: tempC,
+    humidity_pct: humidityPct,
+    sensor_type: sensorType,
+    sensor_status: sensorStatus,
     servo_angle: Math.min(180, Math.max(0, Math.round(angle))),
     upper_ldr: upperLdr,
     lower_ldr: lowerLdr,
     east_light_detected: eastBool,
     west_light_detected: westBool,
     solar_voltage: panelVolts,
+    load_voltage: loadVolts,
     solar_current: panelAmps,
     solar_power: panelWatts,
     solar_shunt_mv: Number.isFinite(Number(data.panelShuntMv)) ? Number(data.panelShuntMv) : null,
@@ -400,9 +460,9 @@ function mapTelemetryRow(userId, deviceId, data) {
     battery_current: batteryAmps,
     battery_power: batteryWatts,
     battery_shunt_mv: Number.isFinite(Number(data.batteryShuntMv)) ? Number(data.batteryShuntMv) : null,
-    battery_percent: Number.isFinite(Number(data.batteryPercent)) ? Number(data.batteryPercent) : null,
-    wifi_rssi_dbm: Number.isFinite(Number(data.wifiRssiDbm)) ? Number(data.wifiRssiDbm) : null,
-    uptime_seconds: Number.isFinite(Number(data.uptimeSeconds)) ? Number(data.uptimeSeconds) : null,
+    battery_percent: batteryPct,
+    wifi_rssi_dbm: wifiRssi,
+    uptime_seconds: uptimeSec,
     control_mode: mode,
     recorded_at: new Date().toISOString()
   };
@@ -455,7 +515,7 @@ function getMqttConnectionDetails() {
 
 async function handleMqttMessage(topic, payloadBuffer) {
   if (!payloadBuffer || payloadBuffer.length > 8192) return;
-  const match = /^solstice\/v1\/devices\/([a-zA-Z0-9_-]{2,64})\/(telemetry|status|ack|events)$/.exec(topic);
+  const match = /^solstice\/(?:v1\/)?devices\/([a-zA-Z0-9_-]{2,64})\/(telemetry|status|ack|events)$/.exec(topic);
   if (!match) return;
   const [, deviceId, kind] = match;
 
@@ -493,6 +553,8 @@ async function handleMqttMessage(topic, payloadBuffer) {
     if (typeof payload.ipAddress === 'string' && payload.ipAddress.length <= 64) devicePatch.ip_address = payload.ipAddress;
     if (typeof payload.firmwareVersion === 'string' && payload.firmwareVersion.length <= 32) devicePatch.firmware_version = payload.firmwareVersion;
     if (Number.isFinite(Number(row.wifi_rssi_dbm))) devicePatch.wifi_rssi_dbm = Math.round(Number(row.wifi_rssi_dbm));
+    if (row.board_type) devicePatch.board_type = row.board_type;
+    if (row.sensor_type) devicePatch.sensor_type = row.sensor_type;
 
     await supabaseRest(
       `user_esp_devices?user_id=eq.${encodeURIComponent(userId)}&device_id=eq.${encodeURIComponent(deviceId)}`,
@@ -864,11 +926,12 @@ async function handle(req, res) {
     const payload = await readJsonBody(req);
     const pairingCode = String(payload?.pairingCode || '').trim().toUpperCase();
     const rawChipId = String(payload?.chipId || '').trim().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    const claimedBoardType = payload?.boardType ? normalizeBoardType(payload.boardType, null) : null;
     if (!/^SOL-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(pairingCode)) {
       return json(res, 400, { error: 'Invalid pairing code format.' });
     }
     if (!rawChipId || rawChipId.length < 4 || rawChipId.length > 32) {
-      return json(res, 400, { error: 'Valid ESP8266 chipId is required.' });
+      return json(res, 400, { error: 'Valid hardware chipId is required.' });
     }
 
     const nowIso = new Date().toISOString();
@@ -888,6 +951,12 @@ async function handle(req, res) {
     }
 
     const userId = sessionRow.user_id;
+    const boardType = normalizeBoardType(sessionRow.board_type || claimedBoardType, 'esp8266');
+    const sensorType = normalizeSensorType(sessionRow.sensor_type, 'none');
+    const deviceLocation = sessionRow.device_location || null;
+    if (claimedBoardType && sessionRow.board_type && claimedBoardType !== normalizeBoardType(sessionRow.board_type)) {
+      return json(res, 409, { error: `Board mismatch: session expects ${sessionRow.board_type.toUpperCase()} but hardware reported ${claimedBoardType.toUpperCase()}.` });
+    }
     // Reuse existing permanent device_id if this chipId or target_device_id already belongs to user
     let deviceId = sessionRow.target_device_id || '';
     if (!deviceId) {
@@ -895,7 +964,7 @@ async function handle(req, res) {
         `user_esp_devices?user_id=eq.${encodeURIComponent(userId)}&chip_id=eq.${encodeURIComponent(rawChipId)}&select=device_id&limit=1`,
         { requireServiceRole: true }
       );
-      deviceId = existingChip?.[0]?.device_id || ('esp-' + rawChipId);
+      deviceId = existingChip?.[0]?.device_id || (`${boardType}-${rawChipId}`);
     }
 
     const deviceSecret = randomBytes(24).toString('base64url');
@@ -908,8 +977,11 @@ async function handle(req, res) {
         user_id: userId,
         device_id: deviceId,
         device_name: sessionRow.device_name || 'Solar Tracker',
+        board_type: boardType,
+        sensor_type: sensorType,
+        location: deviceLocation,
         chip_id: rawChipId,
-        firmware_version: typeof payload.firmwareVersion === 'string' ? payload.firmwareVersion.slice(0, 32) : '2.0.0',
+        firmware_version: typeof payload.firmwareVersion === 'string' ? payload.firmwareVersion.slice(0, 32) : '2.1.0',
         ip_address: typeof payload.ipAddress === 'string' ? payload.ipAddress.slice(0, 64) : null,
         wifi_ssid: typeof payload.wifiSsid === 'string' ? payload.wifiSsid.slice(0, 64) : null,
         wifi_rssi_dbm: Number.isFinite(Number(payload.wifiRssiDbm)) ? Math.round(Number(payload.wifiRssiDbm)) : null,
@@ -939,19 +1011,21 @@ async function handle(req, res) {
 
     const cfgRows = await supabaseRest('device_configs?on_conflict=user_id,device_id', {
       method: 'POST',
-      body: { user_id: userId, device_id: deviceId },
+      body: { user_id: userId, device_id: deviceId, board_type: boardType, sensor_type: sensorType },
       prefer: 'resolution=merge-duplicates,return=representation',
       requireServiceRole: true
     });
-    const cfg = cfgRows?.[0] || { min_angle: 20, max_angle: 160, step_angle: 5, telemetry_interval_ms: 2000, ldr_active_low: true };
+    const cfg = cfgRows?.[0] || { min_angle: 20, max_angle: 160, step_angle: 5, telemetry_interval_ms: 2000, ldr_active_low: true, sensor_type: sensorType };
 
     await supabaseRest(
       `pairing_sessions?id=eq.${encodeURIComponent(sessionRow.id)}`,
       { method: 'PATCH', body: { claimed_device_id: deviceId }, requireServiceRole: true }
     );
 
-    await logDeviceEvent(userId, deviceId, 'paired', 'info', `Paired ESP8266 (${deviceId}) via one-time code.`, {
+    await logDeviceEvent(userId, deviceId, 'paired', 'info', `Paired ${boardType.toUpperCase()} (${deviceId}) via one-time code.`, {
       chipId: rawChipId,
+      boardType,
+      sensorType,
       wifiSsid: payload.wifiSsid || null
     });
 
@@ -959,6 +1033,9 @@ async function handle(req, res) {
       ok: true,
       deviceId,
       deviceName: sessionRow.device_name || 'Solar Tracker',
+      boardType,
+      sensorType,
+      deviceLocation,
       deviceSecret,
       mqttConfigured: Boolean(mqttDetails),
       mqttBrokerHost: mqttDetails?.host || '',
@@ -972,7 +1049,8 @@ async function handle(req, res) {
         maxAngle: cfg.max_angle,
         stepAngle: cfg.step_angle,
         telemetryIntervalMs: cfg.telemetry_interval_ms,
-        ldrActiveLow: cfg.ldr_active_low
+        ldrActiveLow: cfg.ldr_active_low,
+        sensorType: cfg.sensor_type || sensorType
       }
     });
   }
@@ -991,6 +1069,12 @@ async function handle(req, res) {
       }
       const payload = await readJsonBody(req);
       const deviceName = String(payload?.deviceName || 'Solar Tracker').trim().slice(0, 64) || 'Solar Tracker';
+      const boardType = normalizeBoardType(payload?.boardType, null);
+      if (!boardType) {
+        return json(res, 400, { error: 'Please select a valid board type (ESP8266 or ESP32).' });
+      }
+      const sensorType = normalizeSensorType(payload?.sensorType, 'none');
+      const deviceLocation = payload?.deviceLocation ? String(payload.deviceLocation).trim().slice(0, 96) : null;
       const targetDeviceId = payload?.targetDeviceId ? String(payload.targetDeviceId).trim() : null;
       if (targetDeviceId && !/^[a-zA-Z0-9_-]{2,64}$/.test(targetDeviceId)) {
         return json(res, 400, { error: 'Invalid target device ID.' });
@@ -1011,6 +1095,9 @@ async function handle(req, res) {
           user_id: user.id,
           pairing_code: pairingCode,
           device_name: deviceName,
+          board_type: boardType,
+          sensor_type: sensorType,
+          device_location: deviceLocation,
           target_device_id: targetDeviceId,
           expires_at: expiresAt
         },
@@ -1021,6 +1108,9 @@ async function handle(req, res) {
         pairingCode,
         expiresAt,
         deviceName,
+        boardType,
+        sensorType,
+        deviceLocation,
         cloudUrl: getEffectiveOrigin(req),
         mqttReady: hasMqttConfig()
       });
@@ -1038,20 +1128,36 @@ async function handle(req, res) {
       if (!row) return json(res, 404, { error: 'Pairing code not found' });
 
       let device = null;
+      let latestTelemetry = null;
       if (row.claimed_device_id) {
-        const devRows = await supabaseRest(
-          `user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(row.claimed_device_id)}&select=*&limit=1`,
-          { userToken: user.token }
-        );
+        const [devRows, telRows] = await Promise.all([
+          supabaseRest(
+            `user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(row.claimed_device_id)}&select=*&limit=1`,
+            { userToken: user.token }
+          ),
+          supabaseRest(
+            `esp_telemetry?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(row.claimed_device_id)}&order=recorded_at.desc&limit=1&select=*`,
+            { userToken: user.token }
+          ).catch(() => [])
+        ]);
         device = sanitizeDevice(devRows?.[0]);
+        latestTelemetry = telRows?.[0] || null;
       }
 
       const expired = !row.used_at && new Date(row.expires_at).getTime() <= Date.now();
+      const heartbeatSeen = Boolean(device?.is_connected && device?.last_seen_at);
+      const verificationState = row.used_at
+        ? (heartbeatSeen ? 'connected' : 'pairing')
+        : expired ? 'failed' : 'waiting';
       return json(res, 200, {
         status: row.used_at ? 'claimed' : expired ? 'expired' : 'pending',
+        verificationState,
         claimedDeviceId: row.claimed_device_id || null,
+        boardType: row.board_type || device?.board_type || 'esp8266',
+        sensorType: row.sensor_type || device?.sensor_type || 'none',
         expiresAt: row.expires_at,
-        device
+        device,
+        latestTelemetry
       });
     }
 
@@ -1193,6 +1299,9 @@ async function handle(req, res) {
         const telemetryMs = Math.min(60000, Math.max(1000, Math.round(Number(body.telemetry_interval_ms ?? 2000))));
         const ldrActiveLow = body.ldr_active_low !== false;
         const lowBattery = Math.min(100, Math.max(0, Number(body.low_battery_threshold ?? 20)));
+        const sensorType = body.sensor_type !== undefined
+          ? normalizeSensorType(body.sensor_type, 'none')
+          : normalizeSensorType(owned.sensor_type, 'none');
         if (minAngle >= maxAngle) return json(res, 400, { error: 'min_angle must be less than max_angle' });
 
         const saved = await supabaseRest('device_configs?on_conflict=user_id,device_id', {
@@ -1200,6 +1309,8 @@ async function handle(req, res) {
           body: {
             user_id: user.id,
             device_id: deviceId,
+            board_type: normalizeBoardType(owned.board_type, 'esp8266'),
+            sensor_type: sensorType,
             min_angle: minAngle,
             max_angle: maxAngle,
             step_angle: stepAngle,
@@ -1211,10 +1322,15 @@ async function handle(req, res) {
           userToken: user.token
         });
 
+        await supabaseRest(
+          `user_esp_devices?user_id=eq.${encodeURIComponent(user.id)}&device_id=eq.${encodeURIComponent(deviceId)}`,
+          { method: 'PATCH', body: { sensor_type: sensorType }, userToken: user.token }
+        ).catch(() => {});
+
         let pushedViaMqtt = false;
         if (mqttConnected) {
           await publishMqtt(`solstice/v1/devices/${deviceId}/config`, {
-            minAngle, maxAngle, stepAngle, telemetryIntervalMs: telemetryMs, ldrActiveLow, ts: Date.now()
+            minAngle, maxAngle, stepAngle, telemetryIntervalMs: telemetryMs, ldrActiveLow, sensorType, ts: Date.now()
           }).then(() => { pushedViaMqtt = true; }).catch(() => {});
         }
         return json(res, 200, { config: saved?.[0] || null, pushedViaMqtt });
