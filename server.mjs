@@ -926,7 +926,8 @@ async function handle(req, res) {
     if (!checkRateLimit('device_reset', deviceId, 5, 60000)) return json(res, 429, { error: 'Too many reset attempts.' });
     const auth = await verifyDeviceCredential(deviceId, deviceSecret);
     if (!auth) return json(res, 401, { error: 'Device authentication failed; reset was not performed.' });
-    await supabaseRest('device_credentials?user_id=eq.' + encodeURIComponent(auth.userId) + '&device_id=eq.' + encodeURIComponent(deviceId) + '&revoked_at=is.null', { method: 'PATCH', body: { revoked_at: new Date().toISOString() }, requireServiceRole: true });
+    // Deleting the owned device row atomically cascades to device_credentials and all device data.
+    // Avoid a separate revoke write that could leave the device unable to retry if unlink then fails.
     deviceAuthCache.delete(deviceId);
     activeRelays.delete(auth.userId + ':' + deviceId);
     await supabaseRest('pairing_sessions?user_id=eq.' + encodeURIComponent(auth.userId) + '&or=(claimed_device_id.eq.' + encodeURIComponent(deviceId) + ',target_device_id.eq.' + encodeURIComponent(deviceId) + ')', { method: 'DELETE', requireServiceRole: true }).catch(() => {});
