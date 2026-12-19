@@ -977,7 +977,10 @@ async function handle(req, res) {
     // Reuse existing permanent device_id if this chipId or target_device_id already belongs to user
     const requestedDeviceId = String(payload?.deviceId || '').trim();
     if (requestedDeviceId && !/^[a-zA-Z0-9_-]{2,64}$/.test(requestedDeviceId)) return json(res, 400, { error: 'Invalid permanent device ID.' });
-    let deviceId = sessionRow.target_device_id || requestedDeviceId || '';
+    if (requestedDeviceId && sessionRow.target_device_id && requestedDeviceId !== sessionRow.target_device_id) {
+      return json(res, 409, { error: 'Pairing session device ID does not match the permanent hardware ID.' });
+    }
+    let deviceId = requestedDeviceId || sessionRow.target_device_id || '';
     if (!deviceId) {
       const existingChip = await supabaseRest(
         `user_esp_devices?user_id=eq.${encodeURIComponent(userId)}&chip_id=eq.${encodeURIComponent(rawChipId)}&select=device_id&limit=1`,
