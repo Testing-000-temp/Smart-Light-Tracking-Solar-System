@@ -181,7 +181,7 @@ void handlePortalRoot() {
     "<title>Solstice Setup</title><style>body{font-family:system-ui;background:#0d1312;color:#f4f7ed;padding:18px;max-width:460px;margin:auto}"
     "input,select,button{width:100%;padding:10px;margin:6px 0 14px;border-radius:8px;border:1px solid #2a3831;background:#141d1b;color:#f4f7ed;box-sizing:border-box}"
     "button{background:#ddf98a;color:#17230e;font-weight:700;cursor:pointer}h2{margin-top:0}small{color:#afbeb5}</style></head><body>"
-    "<h2>Solstice Cloud Setup</h2><form method='POST' action='/save'>");
+    "<h2>SOLSTICE</h2><p>Smart Solar Tracking &amp; Monitoring System<br>EEE<br>Final Year Diploma Project</p><form method='POST' action='/save'>");
   if (options.length() > 0) {
     page += "<label>Nearby 2.4 GHz Networks (copy to Primary/Hotspot)</label><select onchange=\"document.getElementById('s1').value=this.value\"><option value=''>-- Select scanned Wi-Fi --</option>" + options + "</select>";
   }
@@ -191,7 +191,10 @@ void handlePortalRoot() {
   page += "<label>Secondary Wi-Fi Password</label><input name='pass2' type='password' value='" + htmlEscape(cfg.pass2) + "'>";
   page += "<label>Solstice Cloud URL</label><input name='cloudUrl' placeholder='https://your-app.onrender.com' value='" + htmlEscape(cfg.cloudUrl) + "' required>";
   page += "<label>One-Time Pairing Code <small>(blank if already paired)</small></label><input name='pairingCode' placeholder='SOL-XXXX-XXXX' value='" + htmlEscape(cfg.pendingCode) + "'>";
-  page += "<button type='submit'>Save &amp; Connect</button></form></body></html>";
+  page += "<button type='submit'>Save &amp; Connect</button></form>";
+  page += "<hr><p><strong>Device ID:</strong> " + htmlEscape(cfg.deviceId) + "</p>";
+  page += "<form method='POST' action='/full-reset' onsubmit=\"return confirm('Full Reset unlinks this device and clears Wi-Fi/cloud credentials. Device ID stays the same. Continue?')\"><button type='submit'>Full Reset</button></form>";
+  page += "</body></html>";
   portalServer.send(200, "text/html", page);
 }
 
