@@ -85,6 +85,8 @@ unsigned long lastAutoTrackAt = 0;
 unsigned long lastMqttAttemptAt = 0;
 unsigned long wifiLostSinceMs = 0;
 unsigned long setupBtnPressedAt = 0;
+bool pendingFullReset = false;
+bool pendingWifiPortal = false;
 
 String getChipIdHex() {
   char buf[16];
@@ -210,6 +212,11 @@ void handlePortalSave() {
   ESP.restart();
 }
 
+void handlePortalFullReset() {
+  pendingFullReset = true;
+  portalServer.send(200, "text/html", "<h2>Solstice Full Reset</h2><p>Secure cloud unlink requested. Existing credentials will be kept if cloud verification fails.</p>");
+}
+
 void startSetupPortal() {
   if (portalActive) return;
   portalActive = true;
@@ -220,6 +227,7 @@ void startSetupPortal() {
   dnsServer.start(53, "*", WiFi.softAPIP());
   portalServer.on("/", HTTP_GET, handlePortalRoot);
   portalServer.on("/save", HTTP_POST, handlePortalSave);
+  portalServer.on("/full-reset", HTTP_POST, handlePortalFullReset);
   portalServer.onNotFound(handlePortalRoot);
   portalServer.begin();
   Serial.println("Setup Portal AP active: " + apName + " -> http://192.168.4.1");
@@ -274,6 +282,7 @@ bool claimPairingCodeIfNeeded() {
   JsonDocument reqDoc;
   reqDoc["pairingCode"] = cfg.pendingCode;
   reqDoc["chipId"] = getChipIdHex();
+  reqDoc["deviceId"] = cfg.deviceId;
   reqDoc["firmwareVersion"] = FW_VERSION;
   reqDoc["wifiSsid"] = WiFi.SSID();
   reqDoc["wifiRssiDbm"] = WiFi.RSSI();
@@ -341,6 +350,9 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 
   String t(topic);
   if (t.endsWith("/command")) {
+    const char* action = doc["action"] | "";
+    if (strcmp(action, "full_reset") == 0) { pendingFullReset = true; return; }
+    if (strcmp(action, "change_wifi") == 0) { pendingWifiPortal = true; return; }
     const char* cmdId = doc["commandId"] | "";
     if (!doc["mode"].isNull()) {
       const char* m = doc["mode"];
@@ -427,6 +439,49 @@ void ensureMqttConnected() {
   }
 }
 
+bool revokeCloudDeviceBeforeReset() {
+  if (!cfg.deviceId[0] || !cfg.deviceSecret[0]) return true;
+  if (!cfg.cloudUrl[0] || WiFi.status() != WL_CONNECTED) return false;
+  BearSSL::WiFiClientSecure resetTls;
+  resetTls.setBufferSizes(1024, 1024);
+  resetTls.setInsecure();
+  HTTPClient http;
+  String endpoint = String(cfg.cloudUrl);
+  while (endpoint.endsWith("/")) endpoint.remove(endpoint.length() - 1);
+  endpoint += "/api/v2/device/reset";
+  if (!http.begin(resetTls, endpoint)) return false;
+  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(10000);
+  JsonDocument bodyDoc;
+  bodyDoc["deviceId"] = cfg.deviceId;
+  bodyDoc["deviceSecret"] = cfg.deviceSecret;
+  String body;
+  serializeJson(bodyDoc, body);
+  int status = http.POST(body);
+  http.end();
+  return status == 200;
+}
+
+void performFullReset() {
+  Serial.println("Starting secure Full Reset...");
+  if (!revokeCloudDeviceBeforeReset()) {
+    Serial.println("Cloud unlink failed; credentials retained. Reset cancelled.");
+    pendingFullReset = false;
+    return;
+  }
+  String permanentId = cfg.deviceId;
+  if (mqtt.connected()) mqtt.disconnect();
+  WiFi.persistent(false);
+  WiFi.disconnect(true, true);
+  WiFi.mode(WIFI_OFF);
+  cfg = SolsticeConfig();
+  strlcpy(cfg.deviceId, permanentId.c_str(), sizeof(cfg.deviceId));
+  saveConfig();
+  Serial.println("Device ID preserved: " + permanentId);
+  delay(500);
+  ESP.restart();
+}
+
 // ---------------- Sensors & Local Solar Tracking ----------------
 bool readLdr(uint8_t pin) {
   int v = digitalRead(pin);
@@ -491,6 +546,7 @@ void publishTelemetry() {
 
 void setup() {
   Serial.begin(115200);
+  WiFi.persistent(false);
   pinMode(LDR_EAST_PIN, INPUT);
   pinMode(LDR_WEST_PIN, INPUT);
   pinMode(SETUP_BTN_PIN, INPUT_PULLUP);
@@ -500,6 +556,11 @@ void setup() {
   hasBatteryIna = inaBattery.begin();
 
   loadConfig();
+  if (!cfg.deviceId[0]) {
+    String permanentId = "esp8266-" + getChipIdHex();
+    strlcpy(cfg.deviceId, permanentId.c_str(), sizeof(cfg.deviceId));
+    saveConfig();
+  }
   trackerServo.attach(SERVO_PIN);
   trackerServo.write(cfg.currentAngle);
 
@@ -512,6 +573,9 @@ void setup() {
 }
 
 void loop() {
+  if (pendingFullReset) { performFullReset(); return; }
+  if (pendingWifiPortal) { pendingWifiPortal = false; startSetupPortal(); }
+
   // Always keep physical solar tracking running even if Wi-Fi drops
   updateSolarTracking();
 
