@@ -473,12 +473,14 @@ void performFullReset() {
     return;
   }
   String permanentId = cfg.deviceId;
+  String cloudBaseUrl = cfg.cloudUrl; // Public endpoint, not a credential; keep setup convenient.
   if (mqtt.connected()) mqtt.disconnect();
   WiFi.persistent(false);
   WiFi.disconnect(true, true);
   WiFi.mode(WIFI_OFF);
   cfg = SolsticeConfig();
   strlcpy(cfg.deviceId, permanentId.c_str(), sizeof(cfg.deviceId));
+  strlcpy(cfg.cloudUrl, cloudBaseUrl.c_str(), sizeof(cfg.cloudUrl));
   saveConfig();
   Serial.println("Device ID preserved: " + permanentId);
   delay(500);
