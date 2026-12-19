@@ -916,6 +916,23 @@ async function handle(req, res) {
   // ==========================================================================
   // V2 ESP8266 HARDWARE PAIRING CLAIM (HTTPS, single-use expiring code)
   // ==========================================================================
+  // Hardware-authenticated reset: revoke server credentials before unlinking ownership.
+  if (req.method === 'POST' && path === '/api/v2/device/reset') {
+    if (!hasServiceRole()) return json(res, 503, { error: 'Server credentials unavailable; device was not reset.' });
+    const payload = await readJsonBody(req);
+    const deviceId = String(payload?.deviceId || '').trim();
+    const deviceSecret = String(payload?.deviceSecret || '');
+    if (!/^[a-zA-Z0-9_-]{2,64}$/.test(deviceId) || !deviceSecret || deviceSecret.length > 256) return json(res, 400, { error: 'Valid device credentials are required.' });
+    if (!checkRateLimit('device_reset', deviceId, 5, 60000)) return json(res, 429, { error: 'Too many reset attempts.' });
+    const auth = await verifyDeviceCredential(deviceId, deviceSecret);
+    if (!auth) return json(res, 401, { error: 'Device authentication failed; reset was not performed.' });
+    await supabaseRest('device_credentials?user_id=eq.' + encodeURIComponent(auth.userId) + '&device_id=eq.' + encodeURIComponent(deviceId) + '&revoked_at=is.null', { method: 'PATCH', body: { revoked_at: new Date().toISOString() }, requireServiceRole: true });
+    deviceAuthCache.delete(deviceId);
+    activeRelays.delete(auth.userId + ':' + deviceId);
+    await supabaseRest('pairing_sessions?user_id=eq.' + encodeURIComponent(auth.userId) + '&or=(claimed_device_id.eq.' + encodeURIComponent(deviceId) + ',target_device_id.eq.' + encodeURIComponent(deviceId) + ')', { method: 'DELETE', requireServiceRole: true }).catch(() => {});
+    await supabaseRest('user_esp_devices?user_id=eq.' + encodeURIComponent(auth.userId) + '&device_id=eq.' + encodeURIComponent(deviceId), { method: 'DELETE', requireServiceRole: true });
+    return json(res, 200, { ok: true, unlinked: true, credentialsRevoked: true, deviceId });
+  }
   if (req.method === 'POST' && path === '/api/v2/pairing/claim') {
     if (!checkRateLimit('pairing_claim', ip, 15, 60_000)) {
       return json(res, 429, { error: 'Too many pairing attempts. Try again in a minute.' });
@@ -958,7 +975,9 @@ async function handle(req, res) {
       return json(res, 409, { error: `Board mismatch: session expects ${sessionRow.board_type.toUpperCase()} but hardware reported ${claimedBoardType.toUpperCase()}.` });
     }
     // Reuse existing permanent device_id if this chipId or target_device_id already belongs to user
-    let deviceId = sessionRow.target_device_id || '';
+    const requestedDeviceId = String(payload?.deviceId || '').trim();
+    if (requestedDeviceId && !/^[a-zA-Z0-9_-]{2,64}$/.test(requestedDeviceId)) return json(res, 400, { error: 'Invalid permanent device ID.' });
+    let deviceId = sessionRow.target_device_id || requestedDeviceId || '';
     if (!deviceId) {
       const existingChip = await supabaseRest(
         `user_esp_devices?user_id=eq.${encodeURIComponent(userId)}&chip_id=eq.${encodeURIComponent(rawChipId)}&select=device_id&limit=1`,
