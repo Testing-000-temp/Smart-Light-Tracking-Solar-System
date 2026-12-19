@@ -862,6 +862,28 @@ function renderDevicesGrid() {
       await selectActiveDevice(dev.device_id);
       switchCloudView('details');
     };
+    const wifiBtn = document.createElement('button');
+    wifiBtn.type = 'button';
+    wifiBtn.textContent = 'Change Wi-Fi';
+    wifiBtn.disabled = !dev.is_connected;
+    wifiBtn.title = dev.is_connected ? 'Open Wi-Fi setup on the ESP8266' : 'Device must be online to receive this request';
+    wifiBtn.onclick = async () => {
+      if (!confirm('Open Wi-Fi setup? Existing pairing and MQTT credentials will be preserved.')) return;
+      await apiFetch(`/api/v2/devices/${encodeURIComponent(dev.device_id)}/command`, { method: 'POST', body: { action: 'change_wifi' } });
+      alert('Request sent. Connect to Solstice-Setup-XXXX and open http://192.168.4.1. Leave the pairing code blank.');
+    };
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.textContent = 'Full Reset';
+    resetBtn.disabled = !dev.is_connected;
+    resetBtn.title = dev.is_connected ? 'Unlink and reset the ESP8266' : 'Device must be online to receive this request';
+    resetBtn.onclick = async () => {
+      if (!confirm(`FULL RESET ${dev.device_name || dev.device_id}? This removes account pairing and revokes old credentials. The permanent Device ID will be preserved.`)) return;
+      if (prompt('Type RESET to confirm:') !== 'RESET') return;
+      await apiFetch(`/api/v2/devices/${encodeURIComponent(dev.device_id)}/command`, { method: 'POST', body: { action: 'full_reset' } });
+      alert('Full Reset command sent. Wait for the ESP8266 to restart its setup portal.');
+    };
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.textContent = 'Remove';
@@ -871,7 +893,7 @@ function renderDevicesGrid() {
       await refreshDashboardState();
       renderDevicesGrid();
     };
-    actions.append(openBtn, detailsBtn, delBtn);
+    actions.append(openBtn, detailsBtn, wifiBtn, resetBtn, delBtn);
 
     card.append(head, meta, actions);
     grid.append(card);
