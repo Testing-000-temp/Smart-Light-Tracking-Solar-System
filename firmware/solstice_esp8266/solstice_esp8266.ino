@@ -186,9 +186,9 @@ void handlePortalRoot() {
     page += "<label>Nearby 2.4 GHz Networks (copy to Primary/Hotspot)</label><select onchange=\"document.getElementById('s1').value=this.value\"><option value=''>-- Select scanned Wi-Fi --</option>" + options + "</select>";
   }
   page += "<label>Primary Wi-Fi SSID (Home Router)</label><input id='s1' name='ssid1' value='" + htmlEscape(cfg.ssid1) + "' required>";
-  page += "<label>Primary Wi-Fi Password</label><input name='pass1' type='password' value='" + htmlEscape(cfg.pass1) + "'>";
+  page += "<label>Primary Wi-Fi Password</label><input name='pass1' type='password' autocomplete='new-password' placeholder='Enter Wi-Fi password'>";
   page += "<label>Secondary Wi-Fi SSID (Mobile Hotspot)</label><input name='ssid2' value='" + htmlEscape(cfg.ssid2) + "'>";
-  page += "<label>Secondary Wi-Fi Password</label><input name='pass2' type='password' value='" + htmlEscape(cfg.pass2) + "'>";
+  page += "<label>Secondary Wi-Fi Password</label><input name='pass2' type='password' autocomplete='new-password' placeholder='Optional mobile hotspot password'>";
   page += "<label>Solstice Cloud URL</label><input name='cloudUrl' placeholder='https://your-app.onrender.com' value='" + htmlEscape(cfg.cloudUrl) + "' required>";
   page += "<label>One-Time Pairing Code <small>(blank if already paired)</small></label><input name='pairingCode' placeholder='SOL-XXXX-XXXX' value='" + htmlEscape(cfg.pendingCode) + "'>";
   page += "<button type='submit'>Save &amp; Connect</button></form>";
