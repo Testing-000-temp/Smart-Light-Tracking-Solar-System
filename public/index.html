@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="Solstice Cloud V2 is the remote IoT control dashboard for your ESP8266 and ESP32 solar tracker.">
-<title>Solstice · Solar Tracker</title>
+<title>Smart Solar Tracker</title>
 <meta name="google-site-verification" content="Q5qfsFiE04eYS1-mEhsDIlnNa0oV5fkGXTvcHytVz7M" />
 <link rel="icon" href="mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
@@ -66,7 +66,7 @@
 </div>
 <div class="dashboard" id="solar-angle">
 <section class="card visual" aria-labelledby="visual-title">
-<div class="sectionhead"><div><p class="eyebrow">PANEL ORIENTATION</p><h2 id="visual-title">3D tracker</h2></div><button type="button" id="resetView">Reset view</button></div>
+<div class="sectionhead"><div><p class="eyebrow">PANEL ORIENTATION</p><h2 id="visual-title">3D Tracker</h2></div><button type="button" id="resetView">Reset view</button></div>
 <div class="stage"><canvas id="scene" tabindex="0" aria-label="Interactive 3D solar tracker. Use arrow keys to orbit."></canvas><div class="readout"><small>COMMANDED ANGLE</small><strong id="angle">45°</strong></div><span class="tip">Drag to orbit <i></i> Arrow keys</span></div>
 <div class="sensors"><div><span>East LDR</span><strong id="east">—</strong><i aria-hidden="true"><b id="eastBar"></b></i></div><div><span>West LDR</span><strong id="west">—</strong><i aria-hidden="true"><b id="westBar"></b></i></div></div>
 <p class="sensor-note" id="lightHelp">Digital inputs report a light threshold, not intensity.</p>
@@ -74,7 +74,7 @@
 <section class="card controls" aria-labelledby="controls-title">
 <div class="sectionhead"><div><p class="eyebrow">TRACKING</p><h2 id="controls-title">Panel controls</h2></div><span class="control-icon" aria-hidden="true">⌖</span></div>
 <div class="modes" role="group" aria-label="Tracking mode"><button id="auto" aria-pressed="true">Automatic</button><button id="manual" aria-pressed="false">Manual</button></div>
-<p id="modeHelp">The demo follows a simulated light source.</p><p class="servo-note">The SG90 angle is the controller’s command. The panel has no separate position sensor in the parts list.</p>
+<p id="modeHelp">The demo follows a simulated light source.</p><p class="servo-note">The SG90 angle is the controller’s command.📡</p>
 <div class="divider"></div>
 <label for="target">Target angle <output id="desired" for="target">45°</output></label>
 <input type="range" id="target" min="20" max="160" value="45" disabled>
@@ -98,11 +98,11 @@
 </section>
 <section class="card electrical" id="power-voltage" aria-labelledby="electricalTitle">
 <div class="sectionhead"><div><p class="eyebrow">TELEMETRY</p><h2 id="electricalTitle">Power &amp; voltage</h2></div><p id="electricalHelp">Simulated readings</p></div>
-<section class="rail" aria-labelledby="solarRail"><h3 id="solarRail">Solar panel <span>INA219 · Panel circuit</span></h3><dl>
+<section class="rail" aria-labelledby="solarRail"><h3 id="solarRail">Solar panel <span> Panel circuit</span></h3><dl>
 <div><dt>Voltage</dt><dd id="volts">—</dd></div><div><dt>Current</dt><dd id="amps">—</dd></div>
 <div><dt>Power</dt><dd id="watts">—</dd></div><div><dt>Shunt voltage</dt><dd id="pvShunt">—</dd></div>
 </dl></section>
-<section class="rail" aria-labelledby="batteryRail"><h3 id="batteryRail">Battery pack <span>INA219 · Battery circuit</span></h3><dl>
+<section class="rail" aria-labelledby="batteryRail"><h3 id="batteryRail">Battery pack <span> Battery circuit</span></h3><dl>
 <div><dt>Pack voltage</dt><dd id="battery">—</dd></div><div><dt>Pack current</dt><dd id="batteryAmps">—</dd></div>
 <div><dt>Pack power</dt><dd id="batteryWatts">—</dd></div><div><dt>Shunt voltage</dt><dd id="batteryShunt">—</dd></div>
 <div><dt>Battery flow</dt><dd id="batteryFlow">—</dd></div><div><dt>Charge estimate</dt><dd id="batteryPercent">—</dd></div>
@@ -266,7 +266,7 @@
 </section>
 
 <footer class="dept-footer" aria-label="Project credits">
-<h2 class="dept-title">⚡ DEEE</h2>
+<h2 class="dept-title">⚡DEEE</h2>
 <p class="dept-degree">Diploma in Electrical and Electronics Engineering</p>
 <p class="dept-inst">Srinivasa Institute of Engineering and Technology (SIET)</p>
 <p class="dept-meta"><span>Batch 2024–27</span><span>Final Year Diploma Project</span></p>
