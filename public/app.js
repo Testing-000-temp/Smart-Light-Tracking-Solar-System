@@ -448,13 +448,13 @@ el('activeDeviceSelect')?.addEventListener('change', async event => {
 
 const sample = {
   angle: 45, mode: 'auto', eastLightDetected: true, westLightDetected: false,
-  panelVolts: 16.9, panelAmps: 0.37, panelWatts: 6.25, panelShuntMv: 37,
-  batteryVolts: 12.4, batteryAmps: 0.24, batteryShuntMv: 24,
-  batteryPercent: 78, wifiRssiDbm: -58, uptimeSeconds: 5025
+  panelVolts: 16.9, panelAmps: 0.37, panelWatts: 6.25,
+  batteryVolts: 12.4, batteryAmps: 0.24,
+  batteryPercent: 78, temperature: 28.5, wifiRssiDbm: -58, uptimeSeconds: 5025
 };
 const metrics = [
-  ['watts','panelWatts','W',2], ['volts','panelVolts','V',2], ['amps','panelAmps','A',3], ['pvShunt','panelShuntMv','mV',2],
-  ['battery','batteryVolts','V',2], ['batteryAmps','batteryAmps','A',3], ['batteryWatts','batteryWatts','W',2], ['batteryShunt','batteryShuntMv','mV',2]
+  ['watts','panelWatts','W',2], ['volts','panelVolts','V',2], ['amps','panelAmps','A',3],
+  ['battery','batteryVolts','V',2], ['batteryAmps','batteryAmps','A',3], ['batteryWatts','batteryWatts','W',2]
 ];
 const within = (n, min, max) => Number.isFinite(n) && n >= min && n <= max;
 
@@ -484,7 +484,7 @@ function renderLights(visible) {
         ? Math.round(rawVal) + '%'
         : adc
           ? Math.round(rawVal) + ' raw'
-          : '—';
+          : '--';
     el(side + 'Bar').style.width = pct
       ? rawVal + '%'
       : adc
@@ -545,9 +545,9 @@ function render() {
 function renderCore() {
   const visible = true;
   const ctl = !bridge || liveNow;
-  el('summaryAngle').textContent = reading.angle + '°';
-  el('angle').textContent = bridge && !liveNow ? '—' : reading.angle + '°';
-  document.querySelector('.dial')?.style.setProperty('--ang', (reading.angle - 90) + 'deg');
+  el('summaryAngle').textContent = Number.isFinite(reading.angle) ? reading.angle + '°' : '--';
+  el('angle').textContent = (bridge && !liveNow) || !Number.isFinite(reading.angle) ? '--' : reading.angle + '°';
+  document.querySelector('.dial')?.style.setProperty('--ang', (Number.isFinite(reading.angle) ? reading.angle - 90 : 0) + 'deg');
   renderLights(visible);
   syncSceneAngle(bridge && !liveNow ? null : reading.angle);
 
@@ -564,14 +564,36 @@ function renderCore() {
     const value = metric(key);
     const ready = visible && Number.isFinite(value);
     found ||= ready;
-    el(id).textContent = ready ? value.toFixed(digits) + ' ' + unit : '—';
+    el(id).textContent = ready ? value.toFixed(digits) + ' ' + unit : '--';
+  }
+  const activeSensorType = String(pairedDevice?.sensor_type || reading.sensorType || 'none').toLowerCase();
+  const isDht22 = Boolean(bridge && activeSensorType === 'dht22');
+  const tempEl = el('dashboardTemp');
+  if (tempEl) {
+    const sensorHealthy = reading.sensorStatus !== 'offline' && reading.sensorStatus !== 'error';
+    if (!bridge) {
+      tempEl.textContent = Number.isFinite(reading.temperature) ? reading.temperature.toFixed(1) + ' °C' : '--';
+    } else if (liveNow && activeSensorType !== 'none' && sensorHealthy && Number.isFinite(reading.temperature)) {
+      tempEl.textContent = reading.temperature.toFixed(1) + ' °C';
+    } else {
+      tempEl.textContent = '--';
+    }
+  }
+  const humRow = el('dashboardHumidityRow');
+  const humEl = el('dashboardHumidity');
+  if (humRow) humRow.hidden = !isDht22;
+  if (humEl) {
+    const sensorHealthy = reading.sensorStatus !== 'offline' && reading.sensorStatus !== 'error';
+    humEl.textContent = (isDht22 && liveNow && sensorHealthy && Number.isFinite(reading.humidity))
+      ? reading.humidity.toFixed(1) + ' %'
+      : '--';
   }
   el('summaryWatts').textContent = el('watts').textContent;
   el('summaryVolts').textContent = el('volts').textContent;
   renderBattery(visible);
 
   const flow = metric('batteryAmps');
-  el('batteryFlow').textContent = !visible || !Number.isFinite(flow) ? '—' : Math.abs(flow) < 0.005 ? 'Idle' : flow > 0 ? 'Charging' : 'Discharging';
+  el('batteryFlow').textContent = !visible || !Number.isFinite(flow) ? '--' : Math.abs(flow) < 0.005 ? 'Idle' : flow > 0 ? 'Charging' : 'Discharging';
   renderDiagnostics();
 
   el('electricalHelp').textContent = !liveNow ? (bridge ? 'Device offline' : 'Simulated readings') : found ? 'Live from the device' : 'Waiting for electrical readings.';
@@ -589,7 +611,7 @@ function renderCore() {
 function renderBattery(visible) {
   const value = reading.batteryPercent;
   const valid = visible && Number.isFinite(value) && value >= 0 && value <= 100;
-  const display = valid ? Math.round(value) + '%' : '—';
+  const display = valid ? Math.round(value) + '%' : '--';
   const status = !bridge ? 'Sample reading' : !liveNow ? 'Device offline' :
     !valid ? 'Charge not reported' : value <= 20 ? 'Low charge' : 'Reported charge';
   for (const id of ['summaryBattery', 'batteryPercent', 'chargeNumber']) el(id).textContent = display;
@@ -606,7 +628,7 @@ function renderBattery(visible) {
 function telemetryRowToReading(row) {
   const eastBool = typeof row.east_light_detected === 'boolean' ? row.east_light_detected : undefined;
   const westBool = typeof row.west_light_detected === 'boolean' ? row.west_light_detected : undefined;
-  const num = v => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : undefined);
+  const num = v => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : undefined);
 
   return {
     angle: Number(row.servo_angle),
@@ -618,12 +640,14 @@ function telemetryRowToReading(row) {
     panelVolts: num(row.solar_voltage),
     panelAmps: num(row.solar_current),
     panelWatts: num(row.solar_power),
-    panelShuntMv: num(row.solar_shunt_mv),
     batteryVolts: num(row.battery_voltage),
     batteryAmps: num(row.battery_current),
     batteryWatts: num(row.battery_power),
-    batteryShuntMv: num(row.battery_shunt_mv),
     batteryPercent: num(row.battery_percent),
+    temperature: num(row.temperature_c),
+    humidity: num(row.humidity_pct),
+    sensorType: row.sensor_type || undefined,
+    sensorStatus: row.sensor_status || undefined,
     wifiRssiDbm: num(row.wifi_rssi_dbm),
     uptimeSeconds: num(row.uptime_seconds)
   };
@@ -1097,6 +1121,7 @@ async function loadTemperatureView() {
   if (boardEl) boardEl.textContent = `${boardLabel} · ${pairedDevice.device_name || pairedDevice.device_id}`;
   if (humCard) humCard.hidden = !isDht22;
   if (humChartCard) humChartCard.hidden = !isDht22;
+  if (el('humidityTableCol')) el('humidityTableCol').hidden = !isDht22;
 
   try {
     const { history } = await apiFetch(`/api/v2/devices/${encodeURIComponent(pairedDevice.device_id)}/history?limit=60`);
@@ -1148,7 +1173,7 @@ async function loadTemperatureView() {
     if (!tempRows.length) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
-      td.colSpan = 5;
+      td.colSpan = isDht22 ? 5 : 4;
       td.textContent = 'No Data Available';
       tr.append(td);
       tbody.append(tr);
@@ -1157,14 +1182,18 @@ async function loadTemperatureView() {
         const tr = document.createElement('tr');
         const tCell = document.createElement('td'); tCell.textContent = formatDateTime(r.recorded_at);
         const tempCell = document.createElement('td');
-        tempCell.textContent = r.temperature_c !== null && r.temperature_c !== undefined ? `${Number(r.temperature_c).toFixed(1)} °C` : 'No Data Available';
-        const humCell = document.createElement('td');
-        humCell.textContent = (r.sensor_type === 'dht22' && r.humidity_pct !== null && r.humidity_pct !== undefined)
-          ? `${Number(r.humidity_pct).toFixed(1)} %`
-          : 'Not Available';
+        tempCell.textContent = r.temperature_c !== null && r.temperature_c !== undefined ? `${Number(r.temperature_c).toFixed(1)} °C` : '--';
         const sCell = document.createElement('td'); sCell.textContent = (r.sensor_type || configuredSensor).toUpperCase();
         const stCell = document.createElement('td'); stCell.textContent = r.sensor_status === 'online' ? 'Online' : 'Sensor Offline';
-        tr.append(tCell, tempCell, humCell, sCell, stCell);
+        if (isDht22) {
+          const humCell = document.createElement('td');
+          humCell.textContent = (r.humidity_pct !== null && r.humidity_pct !== undefined)
+            ? `${Number(r.humidity_pct).toFixed(1)} %`
+            : '--';
+          tr.append(tCell, tempCell, humCell, sCell, stCell);
+        } else {
+          tr.append(tCell, tempCell, sCell, stCell);
+        }
         tbody.append(tr);
       }
     }
@@ -1458,7 +1487,7 @@ setInterval(async () => {
     reading.panelVolts = 16.9 + sunlight * 0.5;
     reading.panelAmps = 0.37 + sunlight * 0.04;
     reading.panelWatts = reading.panelVolts * reading.panelAmps;
-    reading.panelShuntMv = reading.panelAmps * 100;
+    reading.temperature = 28.5 + sunlight * 1.2;
     render();
     return;
   }
