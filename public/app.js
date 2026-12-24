@@ -1,6 +1,10 @@
 'use strict';
 
 const el = id => document.getElementById(id);
+const brandName = document.querySelector('.brand span');
+if (brandName?.firstChild?.nodeType === Node.TEXT_NODE) {
+  brandName.firstChild.textContent = 'SSMTS';
+}
 
 const authConfig = window.SOLSTICE_SUPABASE_CONFIG || {};
 const authConfigured = /^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(authConfig.url || '') &&
@@ -23,10 +27,10 @@ let pairingPollTimer = null;
 let pairingExpireTimer = null;
 
 // ---- Demo / Offline / Live state (UI only; nothing here is ever written to the database) ----
-let telemetryIntervalMs = 2000, dashLoaded = false, liveNow = false;
+let telemetryIntervalMs = 5000, dashLoaded = false, liveNow = false, telemetryVisibleNow = false;
 const lastRowAt = {}, lastRx = {};
 const staleMs = () => Math.max(15000, 3 * telemetryIntervalMs);
-// A device is LIVE only while NEW authenticated telemetry rows keep arriving.
+// Track sensor readings separately from the device's cloud heartbeat.
 function noteTelemetry(row) {
   const id = row?.device_id, ts = row?.recorded_at;
   if (!id || lastRowAt[id] === ts) return;
@@ -36,7 +40,11 @@ function noteTelemetry(row) {
   lastRx[id] = first && !(age < staleMs()) ? 0 : Date.now();
 }
 function isLive() {
-  return Boolean(bridge && online && pairedDevice && Date.now() - (lastRx[pairedDevice.device_id] || 0) < staleMs());
+  const seen = Date.parse(pairedDevice?.last_seen_at || '');
+  return Boolean(bridge && online && pairedDevice && Number.isFinite(seen) && Date.now() - seen < 45000);
+}
+function hasFreshTelemetry() {
+  return Boolean(pairedDevice && Date.now() - (lastRx[pairedDevice.device_id] || 0) < staleMs());
 }
 let toastTimer = 0;
 function toast(msg, kind) {
@@ -174,6 +182,7 @@ function updateCornerControls() {
   }
 }
 
+let deviceOptionsSignature = '';
 function renderFleetSummary() {
   const total = devicesList.length;
   const onlineCount = devicesList.filter(d => d.is_connected).length;
@@ -190,7 +199,9 @@ function renderFleetSummary() {
   }
 
   const select = el('activeDeviceSelect');
-  if (select) {
+  const signature = JSON.stringify([pairedDevice?.device_id, devicesList.map(d => [d.device_id, d.device_name, d.is_connected])]);
+  if (select && signature !== deviceOptionsSignature) {
+    deviceOptionsSignature = signature;
     select.replaceChildren();
     if (!devicesList.length) {
       const opt = document.createElement('option');
@@ -536,20 +547,21 @@ function syncSceneAngle(angleValue) {
 // Offline devices render clearly-labelled DEMO values; real readings are only shown while LIVE.
 function render() {
   liveNow = isLive();
+  telemetryVisibleNow = hasFreshTelemetry();
   const real = reading;
-  if (bridge && !liveNow) reading = { ...sample };
+  if (bridge && (!liveNow || !hasFreshTelemetry())) reading = { mode: pairedDevice?.control_mode || 'auto' };
   try { renderCore(); } finally { reading = real; }
   applyDevState();
 }
 
 function renderCore() {
-  const visible = true;
-  const ctl = !bridge || liveNow;
-  el('summaryAngle').textContent = Number.isFinite(reading.angle) ? reading.angle + '°' : '--';
-  el('angle').textContent = (bridge && !liveNow) || !Number.isFinite(reading.angle) ? '--' : reading.angle + '°';
-  document.querySelector('.dial')?.style.setProperty('--ang', (Number.isFinite(reading.angle) ? reading.angle - 90 : 0) + 'deg');
+  const visible = !bridge || (liveNow && hasFreshTelemetry());
+  const ctl = !bridge || (liveNow && visible);
+  el('summaryAngle').textContent = visible && Number.isFinite(reading.angle) ? reading.angle + '°' : '—';
+  el('angle').textContent = visible && Number.isFinite(reading.angle) ? reading.angle + '°' : '—';
+  if (visible) document.querySelector('.dial')?.style.setProperty('--ang', (reading.angle - 90) + 'deg');
   renderLights(visible);
-  syncSceneAngle(bridge && !liveNow ? null : reading.angle);
+  syncSceneAngle(visible ? reading.angle : null);
 
   const manual = reading.mode === 'manual';
   el('auto').setAttribute('aria-pressed', visible && !manual);
@@ -600,7 +612,7 @@ function renderCore() {
   el('modeHelp').textContent = manual
     ? 'Choose an angle, then select Set angle.'
     : liveNow
-      ? 'The device adjusts the angle using its light sensors.'
+      ? (visible ? 'The device adjusts the angle using its light sensors.' : 'Connected. Waiting for controller readings.')
       : bridge
         ? 'Device offline: showing demo values, controls paused.'
         : 'The demo follows a simulated light source.';
@@ -654,7 +666,8 @@ function telemetryRowToReading(row) {
 }
 
 function applyLiveTelemetryRow(row) {
-  if (!row || !Number.isFinite(Number(row.servo_angle))) return;
+  if (!row || row.servo_angle == null || !Number.isFinite(Number(row.servo_angle))) return;
+  if (latestTelemetryMap[row.device_id]?.recorded_at === row.recorded_at) return;
   latestTelemetryMap[row.device_id] = row;
   noteTelemetry(row);
   if (!pairedDevice || row.device_id !== pairedDevice.device_id) return;
@@ -695,11 +708,12 @@ function subscribeUserRealtime() {
         const idx = devicesList.findIndex(d => d.device_id === payload.new.device_id);
         if (idx >= 0) devicesList[idx] = { ...devicesList[idx], ...payload.new };
         else devicesList.unshift(payload.new);
+        const wasOnline = online;
         if (pairedDevice && pairedDevice.device_id === payload.new.device_id) {
           pairedDevice = { ...pairedDevice, ...payload.new };
           online = Boolean(pairedDevice.is_connected);
         }
-        render();
+        if (wasOnline !== online) render();
         if (activeView === 'devices') renderDevicesGrid();
       }
     })
@@ -732,6 +746,7 @@ function teardownLiveConnection() {
 async function selectActiveDevice(deviceId) {
   const found = devicesList.find(d => d.device_id === deviceId) || null;
   if (!found) return;
+  lastPresencePollAt = 0;
   pairedDevice = found;
   bridge = { deviceId: found.device_id };
   online = Boolean(found.is_connected);
@@ -1471,7 +1486,7 @@ if (supabaseClient) {
   updateCornerControls();
 }
 
-let ticks = 0;
+let ticks = 0, lastPresencePollAt = 0;
 setInterval(async () => {
   if (busy || polling) return;
   const connection = bridge;
@@ -1494,16 +1509,29 @@ setInterval(async () => {
 
   polling = true;
   try {
-    const { data: row } = await supabaseClient
+    if (Date.now() - lastPresencePollAt < 15000) return;
+    lastPresencePollAt = Date.now();
+    const deviceId = pairedDevice.device_id;
+    const [presence, telemetry] = await Promise.allSettled([
+      apiFetch('/api/v2/devices/' + encodeURIComponent(deviceId) + '/presence'),
+      supabaseClient
       .from('esp_telemetry')
       .select('*')
       .eq('user_id', authUser.id)
-      .eq('device_id', pairedDevice.device_id)
+      .eq('device_id', deviceId)
       .order('recorded_at', { ascending: false })
       .limit(1)
-      .maybeSingle();
+      .maybeSingle()
+    ]);
 
     if (connection !== bridge || busy) return;
+    if (presence.status === 'fulfilled' && presence.value.device) {
+      const before = online;
+      pairedDevice = { ...pairedDevice, ...presence.value.device };
+      online = Boolean(pairedDevice.is_connected);
+      if (before !== online) render();
+    }
+    const row = telemetry.status === 'fulfilled' ? telemetry.value.data : null;
     if (row) {
       applyLiveTelemetryRow(row);
     } else if (!pairedDevice.chip_id && pairedDevice.device_url && Date.now() - lastConnectAttemptAt > 5000) {
@@ -1516,7 +1544,9 @@ setInterval(async () => {
 }, 1000);
 
 // Detect stale telemetry / resumed telemetry without any manual refresh
-setInterval(() => { if (isLive() !== liveNow) render(); }, 2000);
+setInterval(() => {
+  if (isLive() !== liveNow || hasFreshTelemetry() !== telemetryVisibleNow) render();
+}, 5000);
 render();
 
 const nav = Array.from(document.querySelectorAll('.section-nav a'));
@@ -1785,3 +1815,4 @@ el('closeSocialDialog')?.addEventListener('click', () => socialDialog.close());
     });
   }, { passive: true });
 })();
+

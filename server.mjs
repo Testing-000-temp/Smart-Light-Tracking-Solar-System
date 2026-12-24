@@ -609,6 +609,13 @@ async function handleMqttMessage(topic, payloadBuffer) {
       { method: 'PATCH', body: patch, requireServiceRole: true }
     );
 
+    // Acknowledge after the online status has been stored.
+    if (isOnline && typeof payload.requestId === 'string' && payload.requestId.length <= 64) {
+      await publishMqtt('solstice/v1/devices/' + deviceId + '/ready', {
+        ok: true, requestId: payload.requestId
+      }).catch(() => {});
+    }
+
     if (isOnline && !wasOnline) {
       await logDeviceEvent(userId, deviceId, 'online', 'info', 'Device connected to Solstice Cloud.', patch);
     } else if (!isOnline && wasOnline) {
@@ -985,9 +992,9 @@ async function handle(req, res) {
         ip_address: typeof payload.ipAddress === 'string' ? payload.ipAddress.slice(0, 64) : null,
         wifi_ssid: typeof payload.wifiSsid === 'string' ? payload.wifiSsid.slice(0, 64) : null,
         wifi_rssi_dbm: Number.isFinite(Number(payload.wifiRssiDbm)) ? Math.round(Number(payload.wifiRssiDbm)) : null,
-        is_connected: true,
-        last_seen_at: nowIso,
-        last_online_at: nowIso
+        is_connected: false,
+        last_seen_at: null,
+        last_online_at: null
       },
       prefer: 'resolution=merge-duplicates,return=minimal',
       requireServiceRole: true
@@ -1231,11 +1238,15 @@ async function handle(req, res) {
     }
 
     // 6. Device-specific routes (/api/v2/devices/:deviceId[/subroute])
-    const devRouteMatch = /^\/api\/v2\/devices\/([a-zA-Z0-9_-]{2,64})(?:\/(history|events|config|command))?$/.exec(path);
+    const devRouteMatch = /^\/api\/v2\/devices\/([a-zA-Z0-9_-]{2,64})(?:\/(history|events|config|command|presence))?$/.exec(path);
     if (devRouteMatch) {
       const [, deviceId, subroute] = devRouteMatch;
       const owned = await fetchUserEspDevice(user.id, deviceId, user.token);
       if (!owned) return json(res, 404, { error: 'Device not found or access denied' });
+
+      if (subroute === 'presence' && req.method === 'GET') {
+        return json(res, 200, { device: sanitizeDevice(owned) });
+      }
 
       if (!subroute && req.method === 'GET') {
         const [telRows, cfgRows, cmdRows, evtRows] = await Promise.all([
