@@ -558,10 +558,15 @@ function renderCore() {
   const visible = !bridge || (liveNow && hasFreshTelemetry());
   const ctl = !bridge || (liveNow && visible);
   el('summaryAngle').textContent = visible && Number.isFinite(reading.angle) ? reading.angle + '°' : '—';
-  el('angle').textContent = visible && Number.isFinite(reading.angle) ? reading.angle + '°' : '—';
+  const hasAngle = visible && Number.isFinite(reading.angle);
+  el('angle').textContent = hasAngle ? reading.angle + '°' : '90°';
+  const angleLabel = document.querySelector('.readout small');
+  const label = hasAngle ? 'COMMANDED ANGLE' : 'PREVIEW ANGLE';
+  if (angleLabel && angleLabel.textContent !== label) angleLabel.textContent = label;
   if (visible) document.querySelector('.dial')?.style.setProperty('--ang', (reading.angle - 90) + 'deg');
   renderLights(visible);
-  syncSceneAngle(visible ? reading.angle : null);
+  // Keep the 3D model available as a clearly labelled preview until Nano data arrives.
+  syncSceneAngle(hasAngle ? reading.angle : 90);
 
   const manual = reading.mode === 'manual';
   el('auto').setAttribute('aria-pressed', visible && !manual);
@@ -612,7 +617,7 @@ function renderCore() {
   el('modeHelp').textContent = manual
     ? 'Choose an angle, then select Set angle.'
     : liveNow
-      ? (visible ? 'The device adjusts the angle using its light sensors.' : 'Connected. Waiting for controller readings.')
+      ? (visible ? 'The device adjusts the angle using its light sensors.' : 'ESP connected. Waiting for Nano telemetry.')
       : bridge
         ? 'Device offline: showing demo values, controls paused.'
         : 'The demo follows a simulated light source.';
